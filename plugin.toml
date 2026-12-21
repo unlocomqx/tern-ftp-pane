@@ -1,0 +1,11 @@
+schema = 1
+id = "ftp-pane"
+name = "FTP Pane"
+version = "0.1.0"
+description = "SFTP, FTP and FTPS in a side panel: saved hosts, Keychain passwords, remote-to-local folder mapping, sync and upload on save."
+host = "host.luau"
+window = "window.luau"
+
+[[blocks]]
+id = "panel"
+title = "FTP"

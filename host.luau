@@ -1537,6 +1537,34 @@ local function edit_model(e)
 	}
 end
 
+local ASKPASS = tern.plugin.data .. "/askpass.sh"
+local ASKPASS_SCRIPT = [[#!/bin/sh
+ask() {
+  printf '%s' "$1" > /dev/tty
+  [ "$2" = secret ] && stty -echo < /dev/tty
+  IFS= read -r a < /dev/tty
+  [ "$2" = secret ] && { stty echo < /dev/tty; printf '
+' > /dev/tty; }
+  printf '%s
+' "$a"
+}
+case "$1" in
+  *assword:*)
+    if [ -n "$FTP_PANE_MARK" ] && [ ! -e "$FTP_PANE_MARK" ]; then
+      : > "$FTP_PANE_MARK"
+      pw=$(/usr/bin/security find-generic-password -s tern-ftp-pane -a "$FTP_PANE_HOST" -w 2>/dev/null)
+      if [ -n "$pw" ]; then
+        printf '%s
+' "$pw"
+        exit 0
+      fi
+    fi
+    ask "$1" secret
+    ;;
+  *) ask "$1" ;;
+esac
+]]
+
 local function sq(s: string): string
 	return "'" .. string.gsub(s, "'", "'\\''") .. "'"
 end
@@ -1557,7 +1585,24 @@ local function ssh_command(h, cwd: string): string?
 	local remote = "cd " .. dir .. " && exec \"$SHELL\" -l"
 	local target = if h.user and h.user ~= "" then h.user .. "@" .. h.host else h.host
 	local known = "UserKnownHostsFile=~/.ssh/known_hosts \"" .. lftp.known_hosts .. "\""
-	return "ssh -t -o " .. sq(known) .. " -p " .. tostring(h.port or 22) .. " " .. sq(target) .. " " .. sq(remote)
+	local ssh = "ssh -t -o " .. sq(known) .. " -p " .. tostring(h.port or 22) .. " " .. sq(target) .. " " .. sq(remote)
+	return 'm="$(mktemp -u /tmp/ftp-pane.XXXXXX)"; SSH_ASKPASS=' .. sq(ASKPASS) .. " SSH_ASKPASS_REQUIRE=force FTP_PANE_HOST=" .. sq(h.id) .. ' FTP_PANE_MARK="$m" ' .. ssh .. '; rm -f "$m"'
+end
+
+-- Writes the askpass helper: the first password prompt gets the Keychain
+-- password; anything else (a retry, a host key question) asks in the terminal.
+local function write_askpass(cb: (boolean) -> ())
+	local ok = pcall(function()
+		pcall(tern.fs.mkdir, tern.plugin.data)
+		tern.fs.write(ASKPASS, ASKPASS_SCRIPT)
+	end)
+	if not ok then
+		cb(false)
+		return
+	end
+	tern.process.run({ "/bin/chmod", "700", ASKPASS }, { timeout_ms = 5000 }, function(r)
+		cb(r.status == 0)
+	end)
 end
 
 local function model(st)
@@ -1778,10 +1823,17 @@ local function on_browse(st, act: string, value: string?)
 	elseif act == "ssh" then
 		local cmd = ssh_command(c.h, c.cwd)
 		if cmd then
-			local enc = string.gsub(cmd, "[^%w%-%._~]", function(ch)
-				return string.format("%%%02X", string.byte(ch))
+			write_askpass(function(ok)
+				if not ok then
+					status(st, "Couldn't write the SSH password helper", "error")
+					st.cx:render()
+					return
+				end
+				local enc = string.gsub(cmd, "[^%w%-%._~]", function(ch)
+					return string.format("%%%02X", string.byte(ch))
+				end)
+				st.cx:open("tern-ftp-pane:ssh?" .. enc)
 			end)
-			st.cx:open("tern-ftp-pane:ssh?" .. enc)
 		end
 	elseif act == "copycwd" then
 		st.cx:copy(c.cwd)

@@ -886,7 +886,7 @@ local FILE_MENU = {
 	{ id = "open", label = "Open", icon = "arrow-right" },
 	{ id = "openlocal", label = "Edit local file", icon = "pen", keys = "⌘↓" },
 	{ id = "download", label = "Download", icon = "download", keys = "⌃⌘D" },
-	{ id = "upload", label = "Upload", icon = "push" },
+	{ id = "upload", label = "Upload local copy", icon = "push" },
 	{ id = "copypath", label = "Copy path", icon = "copy", keys = "⇧⌘C" },
 	{ id = "delete", label = "Delete", icon = "trash", destructive = true, keys = "⌘⌫" },
 }
@@ -1027,7 +1027,7 @@ local function drawBrowse(root)
 	button(acts, "download", "Download", "download", { disabled = none, click = function(u)
 		fileAction(u, names, "download")
 	end })
-	button(acts, "upload", "Upload", "push", { disabled = none, click = function(u)
+	button(acts, "upload", "Upload local copy", "push", { disabled = none, title = "Send your local copy of the selection to the server, replacing it there", click = function(u)
 		fileAction(u, names, "upload")
 	end })
 	button(acts, "delete", "Delete", "trash", { variant = "quiet", disabled = none, click = function(u)

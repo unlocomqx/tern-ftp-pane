@@ -886,7 +886,7 @@ local FILE_MENU = {
 	{ id = "open", label = "Open", icon = "arrow-right" },
 	{ id = "openlocal", label = "Edit local file", icon = "pen", keys = "⌘↓" },
 	{ id = "download", label = "Download", icon = "download", keys = "⌃⌘D" },
-	{ id = "upload", label = "Upload local copy", icon = "push" },
+	{ id = "upload", label = "Upload local copy", icon = "push", keys = "⌃⌘U" },
 	{ id = "copypath", label = "Copy path", icon = "copy", keys = "⇧⌘C" },
 	{ id = "delete", label = "Delete", icon = "trash", destructive = true, keys = "⌘⌫" },
 }
@@ -976,7 +976,7 @@ local function drawBrowse(root)
 			{ id = "mtime", head = "Modified", mono = true },
 		},
 		empty = if c.loading then "" else "Empty folder",
-		keys = { backspace = "up", r = "refresh", escape = "escape", ["cmd+backspace"] = "delete", ["cmd+delete"] = "delete", ["cmd+l"] = "address", ["ctrl+cmd+d"] = "download", ["cmd+down"] = "openlocal", ["shift+cmd+c"] = "copypath" },
+		keys = { backspace = "up", r = "refresh", escape = "escape", ["cmd+backspace"] = "delete", ["cmd+delete"] = "delete", ["cmd+l"] = "address", ["ctrl+cmd+d"] = "download", ["ctrl+cmd+u"] = "upload", ["cmd+down"] = "openlocal", ["shift+cmd+c"] = "copypath" },
 		onChange = redraw,
 		onKey = function(u, act, names)
 			if act == "escape" then
@@ -986,7 +986,7 @@ local function drawBrowse(root)
 				else
 					send(u, "browse", "hosts")
 				end
-			elseif act == "delete" or act == "download" or act == "copypath" then
+			elseif act == "delete" or act == "download" or act == "upload" or act == "copypath" then
 				fileAction(u, names, act)
 			elseif act == "openlocal" then
 				fileAction(u, if s.cursor and s.set[s.cursor] then { s.cursor } else names, act)
@@ -1027,7 +1027,7 @@ local function drawBrowse(root)
 	button(acts, "download", "Download", "download", { disabled = none, click = function(u)
 		fileAction(u, names, "download")
 	end })
-	button(acts, "upload", "Upload local copy", "push", { disabled = none, title = "Send your local copy of the selection to the server, replacing it there", click = function(u)
+	button(acts, "upload", "Upload local copy", "push", { disabled = none, title = "Send your local copy of the selection to the server, replacing it there (⌃⌘U)", click = function(u)
 		fileAction(u, names, "upload")
 	end })
 	button(acts, "delete", "Delete", "trash", { variant = "quiet", disabled = none, click = function(u)

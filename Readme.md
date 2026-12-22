@@ -103,7 +103,7 @@ The form uses real text fields, so the usual macOS editing shortcuts (⌥←, �
 | --- | --- |
 | Hosts | ↑/↓ select, Return connect, ⌘⌫ delete, Esc clear selection |
 | Edit | Return save, Esc cancel |
-| Browse | ↑/↓ select, Return open, ⌘↓ edit local copy, ⌃⌘D download, ⇧⌘C copy path, ⌫ up, `r` refresh, ⌘⌫ delete, Esc clear selection, then back to hosts |
+| Browse | ↑/↓ select, Return open, ⌘↓ edit local copy, ⌃⌘D download, ⌃⌘U upload local copy, ⇧⌘C copy path, ⌫ up, `r` refresh, ⌘⌫ delete, Esc clear selection, then back to hosts |
 | Remote folder picker | ↑/↓ select, Return open, ⌫ up, Esc cancel |
 | Address bar (browser and picker) | ⌘L focus, Return go, Esc back to the list. ⌃Space lists subfolders that filter as you type; ↑/↓ move, Tab or Return fills in the highlighted folder and shows its subfolders, Return right after that goes there, Esc closes |
 

@@ -90,32 +90,104 @@ local function button(parent, key: string, caption: string?, icon: string?, opts
 	return kit.button(parent, key, props, icon, caption)
 end
 
--- An editable path: Return goes there, Esc returns to the list.
+-- An editable path: Return goes there, ⌃Space completes, Esc returns to the list.
+local addr = { browse = { cwd = nil, text = nil }, pick = { cwd = nil, text = nil } }
+local addrWell = {}
+local lastCompRev = nil
+
 local function addressBar(parent, scope: string, cwd: string, listKey: () -> string?)
-	local well = kit.el(parent, "addr", "div", { class = "fld mono fp-addr" })
-	return kit.field(well, "in", {
+	local a = addr[scope]
+	if a.cwd ~= cwd then
+		a.cwd, a.text = cwd, nil
+	end
+	local function back(u)
+		local k = listKey()
+		if k then
+			u.focus(k)
+		end
+	end
+	local well = kit.el(parent, "addr", "div", {
+		class = "fld mono fp-addr",
+		on = { menu = function(u, ev)
+			local comp = M.complete
+			if comp and ev.value and ev.value ~= "" then
+				a.text = comp.base .. ev.value .. "/"
+				view.render(u, "", nil, draw)
+			end
+		end },
+	})
+	addrWell[scope] = well.key
+	local input = kit.field(well, "in", {
 		class = "fld-in",
 		type = "text",
-		value = cwd,
+		value = a.text or cwd,
 		spellcheck = "false",
+		placeholder = "Path · ⌃Space to complete",
 		["aria-label"] = "Remote path",
-		keys = { escape = "back" },
+		keys = { escape = "back", ["ctrl+space"] = "complete" },
 		on = {
-			submit = function(u, ev)
-				send(u, scope, "go", ev.value)
-				local k = listKey()
-				if k then
-					u.focus(k)
-				end
+			input = function(_u, ev)
+				a.text = ev.value
 			end,
-			shortcut = function(u)
-				local k = listKey()
-				if k then
-					u.focus(k)
+			submit = function(u, ev)
+				a.text = nil
+				send(u, scope, "go", ev.value)
+				back(u)
+			end,
+			shortcut = function(u, ev)
+				if ev.value == "complete" then
+					send(u, scope, "complete", a.text or cwd)
+				else
+					a.text = nil
+					view.render(u, "", nil, draw)
+					back(u)
 				end
 			end,
 		},
 	})
+	addrWell[scope .. ":in"] = input.key
+	return input
+end
+
+-- Shows a finished completion: one match fills in, several open a menu.
+local function showCompletion(u)
+	local comp = M.complete
+	local seen = lastCompRev
+	lastCompRev = if comp then comp.rev else 0
+	if not comp or seen == nil or comp.rev == seen then
+		return
+	end
+	if comp.scope ~= M.screen or not addrWell[comp.scope] then
+		return
+	end
+	local a = addr[comp.scope]
+	if #comp.items == 1 then
+		a.text = comp.base .. comp.items[1] .. "/"
+		view.render(u, "", nil, draw)
+		u.focus(addrWell[comp.scope .. ":in"])
+	elseif #comp.items > 1 then
+		local common = comp.items[1]
+		for _, name in comp.items do
+			local n = 0
+			while n < #common and n < #name and string.sub(common, n + 1, n + 1) == string.sub(name, n + 1, n + 1) do
+				n += 1
+			end
+			common = string.sub(common, 1, n)
+		end
+		local typed = a.text or a.cwd or ""
+		if #(comp.base .. common) > #typed then
+			a.text = comp.base .. common
+			view.render(u, "", nil, draw)
+		end
+		local rows = {}
+		for i, name in comp.items do
+			if i > 64 then
+				break
+			end
+			table.insert(rows, { id = name, label = name })
+		end
+		u.menu(addrWell[comp.scope], rows)
+	end
 end
 
 local function statusLine(parent)
@@ -636,7 +708,7 @@ local function drawPick(root)
 		send(u, "pick", "rootdir")
 	end })
 	local tblKey
-	local addr = addressBar(nav, "pick", p.cwd, function()
+	local addrIn = addressBar(nav, "pick", p.cwd, function()
 		return tblKey
 	end)
 	if p.err then
@@ -651,7 +723,7 @@ local function drawPick(root)
 		keys = { backspace = "up", escape = "cancel", ["cmd+l"] = "address" },
 		on = { shortcut = function(u, ev)
 			if ev.value == "address" then
-				u.focus(addr.key)
+				u.focus(addrIn.key)
 			else
 				send(u, "pick", ev.value)
 			end
@@ -725,7 +797,7 @@ local function drawBrowse(root)
 		send(u, "browse", "root")
 	end })
 	local tblKey
-	local addr = addressBar(nav, "browse", c.cwd, function()
+	local addrIn = addressBar(nav, "browse", c.cwd, function()
 		return tblKey
 	end)
 	if c.err then
@@ -779,7 +851,7 @@ local function drawBrowse(root)
 			elseif act == "delete" then
 				fileAction(u, names, "delete")
 			elseif act == "address" then
-				u.focus(addr.key)
+				u.focus(addrIn.key)
 			else
 				send(u, "browse", act)
 			end
@@ -914,6 +986,7 @@ local function render(u)
 	end
 	lastScreen = screen
 	lastEditRev = editRev
+	showCompletion(u)
 end
 
 return {

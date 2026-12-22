@@ -1015,6 +1015,7 @@ local function model(st)
 		log = table.concat(st.log, "\n"),
 		fields = FIELDS,
 		sorts = tern.kv.get("sorts") or {},
+		complete = st.complete,
 	}
 	for _, h in st.hosts do
 		table.insert(m.hosts, {
@@ -1091,6 +1092,56 @@ local function mark_used(st, h)
 	end
 end
 
+-- ⌃Space in an address bar: list the folder being typed and offer the
+-- subfolders that start with the last segment.
+local function complete(st, scope: string, typed: string)
+	local h, cwd, pw
+	if scope == "pick" and st.pick then
+		h, cwd, pw = st.pick.h, st.pick.cwd, st.pick.pw
+	elseif scope == "browse" and st.conn then
+		h, cwd = st.conn.h, st.conn.cwd
+	else
+		return
+	end
+	local cut = 0
+	for i = #typed, 1, -1 do
+		if string.sub(typed, i, i) == "/" then
+			cut = i
+			break
+		end
+	end
+	local base = string.sub(typed, 1, cut)
+	local prefix = string.lower(string.sub(typed, cut + 1))
+	local dir = if base == "" then cwd else resolve(cwd, base)
+	st.compRev = (st.compRev or 0) + 1
+	local rev = st.compRev
+	local function run(pw_: string?)
+		lftp.run(h, pw_, { "cd " .. qp(dir), lftp.LIST }, LIST_TIMEOUT, function(r)
+			if not alive(st) or st.compRev ~= rev then
+				return
+			end
+			local items = tern.json.array({})
+			if r.ok then
+				for _, e in lftp.parse_list(r.out) do
+					if e.kind ~= "file" and string.sub(string.lower(e.name), 1, #prefix) == prefix then
+						table.insert(items, e.name)
+					end
+				end
+			end
+			table.sort(items, function(a, b)
+				return string.lower(a) < string.lower(b)
+			end)
+			st.complete = { scope = scope, rev = rev, base = base, items = items, err = if r.ok then nil else r.message }
+			st.cx:render()
+		end)
+	end
+	if pw ~= nil then
+		run(pw)
+	else
+		with_pw(h, run)
+	end
+end
+
 local function on_host(st, act: string, id: string?)
 	local h = if id then find_host(st.hosts, id) else nil
 	if act == "add" then
@@ -1139,6 +1190,8 @@ local function on_pick(st, act: string, value: string?)
 		pick_list(st, join(p.cwd, value))
 	elseif act == "go" and value then
 		pick_list(st, resolve(p.cwd, value))
+	elseif act == "complete" then
+		complete(st, "pick", value or "")
 	elseif act == "up" then
 		pick_list(st, parent(p.cwd))
 	elseif act == "home" then
@@ -1161,6 +1214,8 @@ local function on_browse(st, act: string, value: string?)
 		disconnect(st)
 	elseif act == "go" and value then
 		list(st, resolve(c.cwd, value))
+	elseif act == "complete" then
+		complete(st, "browse", value or "")
 	elseif act == "up" then
 		list(st, parent(c.cwd))
 	elseif act == "refresh" then

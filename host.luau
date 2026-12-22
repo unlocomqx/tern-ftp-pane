@@ -293,11 +293,16 @@ local function job(st, label: string, cmds: { string }, timeout: number, done: (
 	end
 	local h = c.h
 	st.jobs += 1
+	st.active[label] = (st.active[label] or 0) + 1
 	status(st, label .. "…", "pending")
 	st.cx:render()
 	with_pw(h, function(pw)
 		lftp.run(h, pw, cmds, timeout, function(r)
 			st.jobs -= 1
+			st.active[label] = (st.active[label] or 1) - 1
+			if st.active[label] <= 0 then
+				st.active[label] = nil
+			end
 			if not alive(st) then
 				return
 			end
@@ -717,6 +722,132 @@ local function test_edit(st)
 	end
 end
 
+local function set_val(e, f: string, v: string)
+	e.vals[f] = v
+	e.cur[f] = #v
+	e.focus = f
+end
+
+local function refocus(st)
+	if st.edit then
+		st.cx:frame({ { "focus", "main.form.f_" .. st.edit.focus .. ".v" } })
+	end
+end
+
+local function pick_list(st, dir: string)
+	local p = st.pick
+	if not p then
+		return
+	end
+	p.loading = true
+	p.err = nil
+	lftp.run(p.h, p.pw, { "cd " .. qp(dir), lftp.LIST }, LIST_TIMEOUT, function(r)
+		if not alive(st) or st.pick ~= p then
+			return
+		end
+		p.loading = false
+		if r.ok then
+			local dirs = {}
+			for _, e in lftp.parse_list(r.out) do
+				if e.kind ~= "file" then
+					table.insert(dirs, e)
+				end
+			end
+			p.cwd = dir
+			p.dirs = dirs
+			p.sel = nil
+		else
+			p.err = r.message
+		end
+		st.cx:render()
+	end)
+end
+
+local function pick_remote(st)
+	local e = st.edit
+	local h = edited_host(st)
+	if h.host == "" then
+		e.test = { tone = "error", text = "Fill in the host first" }
+		return
+	end
+	local start = rroot(h)
+	st.pick = { h = h, pw = nil, cwd = start, dirs = {}, sel = nil, loading = true, err = nil }
+	st.screen = "pick"
+	local function go(pw)
+		if not st.pick then
+			return
+		end
+		st.pick.pw = pw
+		pick_list(st, start)
+	end
+	if e.pwTouched or not e.id then
+		go(e.vals.password)
+	else
+		with_pw({ id = e.id }, go)
+	end
+end
+
+local function pick_done(st, choose: boolean)
+	local p = st.pick
+	st.pick = nil
+	st.screen = "edit"
+	if choose and p and st.edit then
+		set_val(st.edit, "remote", if p.cwd == "~" then "" else p.cwd)
+	end
+	refocus(st)
+end
+
+local CHOOSE_FOLDER = {
+	"on run argv",
+	"set p to item 1 of argv",
+	"try",
+	"set d to (POSIX file p) as alias",
+	'return POSIX path of (choose folder with prompt "Local folder for FTP Pane" default location d)',
+	"on error number n",
+	"if n is -128 then error number -128",
+	"end try",
+	'return POSIX path of (choose folder with prompt "Local folder for FTP Pane")',
+	"end run",
+}
+
+local function pick_local(st)
+	local e = st.edit
+	local start = expand_local(e.vals["local"] or "")
+	if start == "" or not tern.fs.exists(start) then
+		start = home()
+	end
+	local argv = { "/usr/bin/osascript" }
+	for _, line in CHOOSE_FOLDER do
+		table.insert(argv, "-e")
+		table.insert(argv, line)
+	end
+	table.insert(argv, start)
+	e.pickingLocal = true
+	local ok = pcall(function()
+		tern.process.run(argv, { timeout_ms = 10 * 60 * 1000 }, function(r)
+			e.pickingLocal = false
+			if not alive(st) or st.edit ~= e then
+				return
+			end
+			if r.status == 0 then
+				local path = string.gsub(r.stdout, "%s+$", "")
+				if #path > 1 then
+					path = string.gsub(path, "/+$", "")
+				end
+				if path ~= "" then
+					set_val(e, "local", short_local(path))
+				end
+			end
+			refocus(st)
+			st.cx:render()
+		end)
+	end)
+	if not ok then
+		e.pickingLocal = false
+		e.test = { tone = "error", text = "Could not open the folder picker" }
+	end
+end
+
 local function remove_host(st, id: string)
 	local hosts = load_hosts()
 	local _, idx = find_host(hosts, id)
@@ -781,6 +912,10 @@ local function keyed(node, key: string)
 	p.key = key
 	node.p = p
 	return node
+end
+
+local function spinner(text: string)
+	return ui.node("spinner", { style = "dots", label = { ui.span(text, "muted") } })
 end
 
 local function status_line(st)
@@ -849,6 +984,10 @@ local function edit_view(st)
 				secret = f.secret or nil,
 				mono = f.mono or nil,
 				placeholder = placeholder,
+				buttons = if f.id == "remote"
+					then { { act = "pickremote", icon = "folder", text = "Browse", title = "Browse remote folders" } }
+					elseif f.id == "local" then { { act = "picklocal", icon = "folder", text = "Choose", title = "Choose a local folder", busy = e.pickingLocal or nil } }
+					else nil,
 			}),
 		}))
 	end
@@ -857,7 +996,7 @@ local function edit_view(st)
 		table.insert(protos, btn(p[2], "proto=" .. p[1], { on = e.proto == p[1], size = "sm" }))
 	end
 	local result = if e.testing
-		then ui.text({ ui.span("Testing connection…", "pending") })
+		then spinner("Testing connection…")
 		elseif e.test then ui.text({ ui.span(e.test.text, e.test.tone) })
 		else ui.text({ ui.span(" ", "muted") })
 	return {
@@ -873,6 +1012,51 @@ local function edit_view(st)
 				btn("Test connection", "test", { busy = e.testing or nil }),
 				btn("Cancel", "cancel", { variant = "quiet", keys = { "escape" } }),
 			}),
+		}),
+	}
+end
+
+local function pick_view(st)
+	local p = st.pick
+	local rows = {}
+	for _, e in p.dirs do
+		table.insert(rows, {
+			id = e.name,
+			cells = { name = { text = e.name, icon = if e.kind == "link" then "link" else "folder", tone = "accent" } },
+		})
+	end
+	local main = {
+		keyed(ui.text({ ui.span("Choose remote folder", "title") }), "title"),
+		keyed(ui.text({ ui.span(p.h.host, "strong"), ui.span("  "), ui.span(p.cwd, "code") }), "path"),
+		keyed(ui.row({
+			btn("Up", "up", { icon = "arrow-up", size = "sm", keys = { "backspace" } }),
+			btn("Login folder", "home", { size = "sm", variant = "quiet" }),
+			btn("/", "rootdir", { size = "sm", variant = "quiet" }),
+		}), "nav"),
+	}
+	if p.err then
+		table.insert(main, keyed(ui.card({ ui.span("Error", "error") }, { ui.text({ ui.span(p.err) }) }, { tone = "error" }), "err"))
+	end
+	if p.loading then
+		table.insert(main, keyed(spinner("Loading " .. p.cwd .. "…"), "spin"))
+	end
+	table.insert(main, ui.node("table", {
+		key = "dirs",
+		cols = { { id = "name", head = "Folder", grow = 1 } },
+		rows = rows,
+		selectable = true,
+		selected = p.sel,
+		empty = if p.loading then "" else "No subfolders",
+	}))
+	table.insert(main, ui.text({ ui.span("Double-click or Enter to open a folder", "muted") }))
+	return {
+		main = ui.col(main),
+		dock = ui.col({
+			ui.row({
+				btn("Use this folder", "choose", { variant = "primary", busy = p.loading or nil, disabled = (not p.loading and p.err ~= nil) and "This folder could not be opened" or nil }),
+				btn("Cancel", "cancel", { variant = "quiet", keys = { "escape" } }),
+			}),
+			ui.text({ ui.span(if p.cwd == "~" then "Saves as blank: the login folder" else "Saves as " .. p.cwd, "muted") }),
 		}),
 	}
 end
@@ -902,6 +1086,7 @@ local function browse_view(st)
 		keyed(ui.row({
 			btn("", "hosts", { icon = "arrow-left", variant = "quiet", size = "sm", title = "Hosts" }),
 			crumbs(c),
+			if c.loading then spinner("Loading…") else ui.text({ ui.span("") }),
 		}), "head"),
 		keyed(ui.row({
 			btn("Up", "up", { icon = "arrow-up", size = "sm", keys = { "backspace" } }),
@@ -922,7 +1107,7 @@ local function browse_view(st)
 		rows = rows,
 		selectable = true,
 		selected = c.sel,
-		empty = if c.loading then "Loading…" else "Empty folder",
+		empty = if c.loading then "" else "Empty folder",
 	}))
 	table.insert(main, ui.text({
 		ui.span("Double-click: open folder or edit file · ", "muted"),
@@ -932,9 +1117,9 @@ local function browse_view(st)
 	local busy = st.jobs > 0
 	local dock = {
 		keyed(ui.row({
-			btn("Download all", "sync=down", { icon = "download", size = "sm", disabled = (not mapped) and "Set a local folder first" or nil }),
-			btn("Upload all", "sync=up", { icon = "upload", size = "sm", disabled = (not mapped) and "Set a local folder first" or nil }),
-			btn("Compare", "compare", { size = "sm", disabled = (not mapped) and "Set a local folder first" or nil }),
+			btn("Download all", "sync=down", { icon = "download", size = "sm", busy = st.active["Download all"] and true or nil, disabled = (not mapped) and "Set a local folder first" or nil }),
+			btn("Upload all", "sync=up", { icon = "upload", size = "sm", busy = st.active["Upload all"] and true or nil, disabled = (not mapped) and "Set a local folder first" or nil }),
+			btn("Compare", "compare", { size = "sm", busy = (st.active["Compare (remote → local)"] or st.active["Compare (local → remote)"]) and true or nil, disabled = (not mapped) and "Set a local folder first" or nil }),
 			btn("Upload on save", "auto", { size = "sm", on = h.auto == true }),
 		}), "sync"),
 		keyed(ui.text({
@@ -1079,9 +1264,32 @@ local function on_event(st, ev, cx)
 				save_edit(st)
 			elseif ev.act == "test" then
 				test_edit(st)
+			elseif ev.act == "pickremote" then
+				pick_remote(st)
+			elseif ev.act == "picklocal" then
+				pick_local(st)
 			elseif ev.act == "cancel" then
 				st.edit = nil
 				st.screen = "hosts"
+			end
+		end
+	elseif st.screen == "pick" and st.pick then
+		local p = st.pick
+		if ev.ev == "select" then
+			p.sel = ev.item
+		elseif ev.ev == "activate" then
+			pick_list(st, join(p.cwd, ev.item))
+		elseif ev.ev == "action" then
+			if ev.act == "up" then
+				pick_list(st, parent(p.cwd))
+			elseif ev.act == "home" then
+				pick_list(st, "~")
+			elseif ev.act == "rootdir" then
+				pick_list(st, "/")
+			elseif ev.act == "choose" then
+				pick_done(st, true)
+			elseif ev.act == "cancel" then
+				pick_done(st, false)
 			end
 		end
 	elseif st.screen == "browse" and st.conn then
@@ -1125,6 +1333,26 @@ local function on_key(st, key, cx)
 			return true
 		end
 		return false
+	end
+	if st.screen == "pick" and st.pick then
+		local p = st.pick
+		local idf = function(e)
+			return e.name
+		end
+		if key.name == "down" or key.name == "j" then
+			p.sel = move_sel(p.dirs, p.sel, 1, idf)
+		elseif key.name == "up" or key.name == "k" then
+			p.sel = move_sel(p.dirs, p.sel, -1, idf)
+		elseif (key.name == "enter" or key.name == "right") and p.sel then
+			pick_list(st, join(p.cwd, p.sel))
+		elseif key.name == "backspace" or key.name == "left" then
+			pick_list(st, parent(p.cwd))
+		elseif key.name == "escape" then
+			pick_done(st, false)
+		else
+			return false
+		end
+		return true
 	end
 	if st.screen == "edit" then
 		local e = st.edit
@@ -1221,6 +1449,7 @@ tern.block.define("panel", {
 			log = {},
 			showlog = false,
 			jobs = 0,
+			active = {},
 			msg = nil,
 			tone = nil,
 			confirm = nil,
@@ -1245,7 +1474,9 @@ tern.block.define("panel", {
 		return "FTP"
 	end,
 	view = function(st, _cx)
-		if st.screen == "edit" and st.edit then
+		if st.screen == "pick" and st.pick then
+			return pick_view(st)
+		elseif st.screen == "edit" and st.edit then
 			return edit_view(st)
 		elseif st.screen == "browse" and st.conn then
 			return browse_view(st)

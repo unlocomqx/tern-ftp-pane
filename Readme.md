@@ -55,6 +55,35 @@ docker run -d --name ftp-pane-demo -p 2222:22 atmoz/sftp demo:demo:::upload
 
 Then add a host: SFTP, host `localhost`, port `2222`, user `demo`, password `demo`, remote folder `/upload`, and any local folder. Remove it with `docker rm -f ftp-pane-demo`.
 
+### Test with an agent
+
+Paste this into a coding agent on your Mac to set up the test server and check it works:
+
+```text
+Set up a local, writable SFTP server for testing the FTP Pane plugin for Tern
+(https://github.com/unlocomqx/tern-ftp-pane).
+1. Check that Docker works (`docker info`). If it doesn't, start the runtime I already have
+   (Colima: `colima start`; OrbStack or Docker Desktop: open the app). If none is installed,
+   stop and ask me before installing anything.
+2. Run: docker run -d --name ftp-pane-demo -p 2222:22 atmoz/sftp demo:demo:::upload
+   (if a container with that name exists, reuse it).
+3. Add sample files, owned by the demo user:
+   docker exec ftp-pane-demo sh -c 'mkdir -p /home/demo/upload/site &&
+     echo "<h1>Hello</h1>" > /home/demo/upload/site/index.html &&
+     echo "Edit me" > /home/demo/upload/readme.txt && chown -R 1000:100 /home/demo/upload'
+4. Check uploads work with lftp (install it with Homebrew if missing). Put the commands on stdin:
+   set sftp:auto-confirm yes; open sftp://localhost:2222; user demo demo;
+   cd /upload; put a local temp file; cls -l; rm that file.
+   Show me the listing.
+5. Create ~/Sites/ftp-pane-demo as the local folder.
+6. Tell me to add this host in the panel (command palette, "FTP: Open panel", then Add host):
+   SFTP, host localhost, port 2222, user demo, password demo, remote folder /upload,
+   local folder ~/Sites/ftp-pane-demo. Then try: connect, Download all, edit a file,
+   turn on Upload on save, save, Refresh.
+Don't touch my other hosts or Keychain items. When I'm done, I can run:
+docker rm -f ftp-pane-demo
+```
+
 ## Keys
 
 The form uses real text fields, so the usual macOS editing shortcuts (⌥←, ⌘A, ⇧-arrows…) work.

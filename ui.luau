@@ -11,7 +11,8 @@ local function newSel()
 	return { set = {}, cursor = nil, anchor = nil }
 end
 local sel = { hosts = newSel(), browse = newSel(), pick = nil }
-local sorts = { hosts = { col = "name", dir = "asc" }, browse = { col = "name", dir = "asc" } }
+local sorts = { hosts = { col = "used", dir = "desc" }, browse = { col = "name", dir = "asc" } }
+local sortsLoaded = false
 local showLog = false
 local lastScreen = nil
 local focusKey = nil
@@ -193,7 +194,9 @@ local function sortRows(rows, sort, key, group)
 		end
 		local ka, kb = key(a, sort.col), key(b, sort.col)
 		if ka == kb then
-			return string.lower(a.id) < string.lower(b.id)
+			local na = if a.cells and a.cells.name then a.cells.name else a.id
+			local nb = if b.cells and b.cells.name then b.cells.name else b.id
+			return string.lower(na) < string.lower(nb)
 		end
 		if desc then
 			return ka > kb
@@ -202,11 +205,13 @@ local function sortRows(rows, sort, key, group)
 	end)
 end
 
+local DESC_FIRST = { used = true, mtime = true, size = true }
+
 local function toggleSort(sort, col: string)
 	if sort.col == col then
 		sort.dir = if sort.dir == "asc" then "desc" else "asc"
 	else
-		sort.col, sort.dir = col, "asc"
+		sort.col, sort.dir = col, if DESC_FIRST[col] then "desc" else "asc"
 	end
 end
 
@@ -299,6 +304,9 @@ local function selTable(parent, key: string, class: string, s, opts)
 			["aria-sort"] = if sorted then (if sort.dir == "asc" then "ascending" else "descending") else nil,
 			on = if sort then { click = function(u)
 				toggleSort(sort, col.id)
+				if opts.sortName then
+					u.send("ui", "sort", opts.sortName .. ":" .. sort.col .. ":" .. sort.dir)
+				end
 				opts.onChange(u)
 			end } else nil,
 		})
@@ -418,22 +426,35 @@ local function drawHosts(root)
 	end })
 	local rows = {}
 	for _, h in M.hosts do
-		table.insert(rows, { id = h.id, icon = "server", cells = { name = h.name, addr = h.addr, map = h.map } })
+		table.insert(rows, {
+			id = h.id,
+			icon = "server",
+			used = h.used or 0,
+			cells = { name = h.name, addr = h.addr, map = h.map, used = h.usedText },
+		})
 	end
+	local byUsed = sorts.hosts.col == "used"
 	sortRows(rows, sorts.hosts, function(r, col)
+		if col == "used" then
+			return r.used
+		end
 		return string.lower(tostring(r.cells[col] or ""))
-	end)
+	end, if byUsed then function(r)
+		return if r.used > 0 then 0 else 1
+	end else nil)
 	local s = sel.hosts
 	local function redraw(u)
 		view.render(u, "", nil, draw)
 	end
-	local tbl = selTable(root, "hosts", "fp-table", s, {
+	local tbl = selTable(root, "hosts", "fp-table fp-hosts", s, {
 		rows = rows,
 		sort = sorts.hosts,
+		sortName = "hosts",
 		columns = {
 			{ id = "name", head = "Name" },
 			{ id = "addr", head = "Address", mono = true },
 			{ id = "map", head = "Local folder", mono = true },
+			{ id = "used", head = "Last used", align = "end" },
 		},
 		empty = "No hosts yet. Add one to start.",
 		keys = { escape = "clear", ["cmd+backspace"] = "delete", ["cmd+delete"] = "delete" },
@@ -697,6 +718,7 @@ local function drawBrowse(root)
 	local tbl = selTable(root, "files", "fp-table fp-files", s, {
 		rows = rows,
 		sort = sorts.browse,
+		sortName = "browse",
 		columns = {
 			{ id = "name", head = "Name" },
 			{ id = "size", head = "Size", align = "end", mono = true },
@@ -822,6 +844,14 @@ end
 
 local function render(u)
 	syncDrafts()
+	if not sortsLoaded and M.sorts then
+		sortsLoaded = true
+		for k, v in M.sorts do
+			if sorts[k] and type(v) == "table" and v.col then
+				sorts[k] = { col = v.col, dir = if v.dir == "desc" then "desc" else "asc" }
+			end
+		end
+	end
 	local screen = M.screen
 	local cwd = if M.conn then M.conn.cwd else nil
 	if screen == "browse" and (screen ~= lastScreen or cwd ~= lastCwd) then

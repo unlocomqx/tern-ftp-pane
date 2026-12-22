@@ -227,6 +227,24 @@ local function when(t: number?): string
 	return if ok then s else tostring(t)
 end
 
+local function ago(t: number?): string
+	if not t then
+		return "Never"
+	end
+	local d = os.time() - t
+	if d < 60 then
+		return "Just now"
+	elseif d < 3600 then
+		return (d // 60) .. "m ago"
+	elseif d < 86400 then
+		return (d // 3600) .. "h ago"
+	elseif d < 86400 * 30 then
+		return (d // 86400) .. "d ago"
+	end
+	local ok, s = pcall(os.date, "%Y-%m-%d", t)
+	return if ok then s else ""
+end
+
 local function addr(h): string
 	local port = h.port and (":" .. tostring(h.port)) or ""
 	return string.format("%s://%s@%s%s", h.proto, h.user or "", h.host or "", port)
@@ -711,6 +729,7 @@ local function save_edit(st)
 	end
 	if old then
 		h.auto = old.auto
+		h.used = old.used
 		hosts[idx] = h
 	else
 		h.id = new_id()
@@ -965,6 +984,7 @@ local function model(st)
 		hosts = tern.json.array({}),
 		log = table.concat(st.log, "\n"),
 		fields = FIELDS,
+		sorts = tern.kv.get("sorts") or {},
 	}
 	for _, h in st.hosts do
 		table.insert(m.hosts, {
@@ -972,6 +992,8 @@ local function model(st)
 			name = h.name or h.host,
 			addr = addr(h),
 			map = short_local(local_root(h)),
+			used = h.used or 0,
+			usedText = ago(h.used),
 		})
 	end
 	if st.screen == "edit" and st.edit then
@@ -1028,11 +1050,23 @@ local function decode_draft(text: string?)
 	return d
 end
 
+local function mark_used(st, h)
+	local hosts = load_hosts()
+	local saved = find_host(hosts, h.id)
+	if saved then
+		saved.used = os.time()
+		h.used = saved.used
+		save_hosts(hosts)
+		st.hosts = hosts
+	end
+end
+
 local function on_host(st, act: string, id: string?)
 	local h = if id then find_host(st.hosts, id) else nil
 	if act == "add" then
 		begin_edit(st, nil)
 	elseif act == "connect" and h then
+		mark_used(st, h)
 		connect(st, h)
 	elseif act == "edit" and h then
 		begin_edit(st, h)
@@ -1146,6 +1180,13 @@ local function on_event(st, ev)
 		on_pick(st, act, value)
 	elseif scope == "browse" then
 		on_browse(st, act, value)
+	elseif scope == "ui" and act == "sort" and value then
+		local tbl, col, dir = string.match(value, "^(%w+):(%w+):(%w+)$")
+		if tbl then
+			local sorts = tern.kv.get("sorts") or {}
+			sorts[tbl] = { col = col, dir = dir }
+			tern.kv.set("sorts", sorts)
+		end
 	end
 end
 

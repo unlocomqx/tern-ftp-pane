@@ -8,6 +8,7 @@ A side panel for SFTP, FTP and FTPS, a bit like WebStorm's Remote Host / Deploym
 - Passwords in the macOS Keychain (service `tern-ftp-pane`), never in plugin files
 - Browse remote folders; double-click a folder to enter it, a file to edit it in Tern
 - Select several rows (⌘-click, ⇧-click, ⌘A) and download, upload or delete them in one go
+- Click a column header to sort; click again to reverse. Folders stay on top
 - Right-click a row: open, download, upload, copy path, delete (deletes ask first)
 - Pick the remote folder by browsing the server, and the local folder with the macOS folder dialog
 - Map a remote folder to a local folder: Download all, Upload all, Compare (dry run both ways)

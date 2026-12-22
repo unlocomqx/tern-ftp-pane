@@ -11,6 +11,7 @@ local function newSel()
 	return { set = {}, cursor = nil, anchor = nil }
 end
 local sel = { hosts = newSel(), browse = newSel(), pick = nil }
+local sorts = { hosts = { col = "name", dir = "asc" }, browse = { col = "name", dir = "asc" } }
 local showLog = false
 local lastScreen = nil
 local focusKey = nil
@@ -179,6 +180,36 @@ local function selClick(s, rows, id, ev)
 	end
 end
 
+-- Sorts `rows` by `sort.col`. `key(row, col)` gives the value to compare;
+-- `group(row)` (lower first) stays fixed whatever the direction.
+local function sortRows(rows, sort, key, group)
+	local desc = sort.dir == "desc"
+	table.sort(rows, function(a, b)
+		if group then
+			local ga, gb = group(a), group(b)
+			if ga ~= gb then
+				return ga < gb
+			end
+		end
+		local ka, kb = key(a, sort.col), key(b, sort.col)
+		if ka == kb then
+			return string.lower(a.id) < string.lower(b.id)
+		end
+		if desc then
+			return ka > kb
+		end
+		return ka < kb
+	end)
+end
+
+local function toggleSort(sort, col: string)
+	if sort.col == col then
+		sort.dir = if sort.dir == "asc" then "desc" else "asc"
+	else
+		sort.col, sort.dir = col, "asc"
+	end
+end
+
 local SEL_KEYS = table.freeze({
 	up = "sel.prev",
 	down = "sel.next",
@@ -255,12 +286,26 @@ local function selTable(parent, key: string, class: string, s, opts)
 	})
 	local tbl = kit.el(box, "tbl", "div", { class = "sf-tbl", role = "table", ["aria-multiselectable"] = "true" })
 	local headRow = kit.el(tbl, "head", "div", { class = "sf-tbl-row head", role = "row" })
+	local sort = opts.sort
 	for _, col in opts.columns do
-		kit.el(headRow, col.id, "div", {
-			class = "sf-tbl-h" .. (if col.align == "end" then " ta-end" else ""),
+		local sorted = sort ~= nil and sort.col == col.id
+		local cls = "sf-tbl-h" .. (if col.align == "end" then " ta-end" else "")
+		if sort then
+			cls ..= " fp-sortable" .. (if sorted then " on" else "")
+		end
+		local h = kit.el(headRow, col.id, "div", {
+			class = cls,
 			role = "columnheader",
-			text = col.head,
+			["aria-sort"] = if sorted then (if sort.dir == "asc" then "ascending" else "descending") else nil,
+			on = if sort then { click = function(u)
+				toggleSort(sort, col.id)
+				opts.onChange(u)
+			end } else nil,
 		})
+		kit.el(h, "l", "span", { text = col.head })
+		if sorted then
+			kit.el(h, "a", "span", { class = "fp-arrow", text = if sort.dir == "asc" then "↑" else "↓" })
+		end
 	end
 	body = kit.el(tbl, "body", "div", { class = "sf-tbl-body", role = "rowgroup" })
 	if #rows == 0 then
@@ -375,12 +420,16 @@ local function drawHosts(root)
 	for _, h in M.hosts do
 		table.insert(rows, { id = h.id, icon = "server", cells = { name = h.name, addr = h.addr, map = h.map } })
 	end
+	sortRows(rows, sorts.hosts, function(r, col)
+		return string.lower(tostring(r.cells[col] or ""))
+	end)
 	local s = sel.hosts
 	local function redraw(u)
 		view.render(u, "", nil, draw)
 	end
 	local tbl = selTable(root, "hosts", "fp-table", s, {
 		rows = rows,
+		sort = sorts.hosts,
 		columns = {
 			{ id = "name", head = "Name" },
 			{ id = "addr", head = "Address", mono = true },
@@ -626,14 +675,28 @@ local function drawBrowse(root)
 			id = e.name,
 			icon = if e.kind == "dir" then "folder" elseif e.kind == "link" then "link" else "file",
 			cells = { name = e.name, size = e.size, mtime = e.mtime },
+			dir = e.kind == "dir",
+			bytes = e.bytes or 0,
+			ts = e.ts or 0,
 		})
 	end
+	sortRows(rows, sorts.browse, function(r, col)
+		if col == "size" then
+			return r.bytes
+		elseif col == "mtime" then
+			return r.ts
+		end
+		return string.lower(r.id)
+	end, function(r)
+		return if r.dir then 0 else 1
+	end)
 	local s = sel.browse
 	local function redraw(u)
 		view.render(u, "", nil, draw)
 	end
 	local tbl = selTable(root, "files", "fp-table fp-files", s, {
 		rows = rows,
+		sort = sorts.browse,
 		columns = {
 			{ id = "name", head = "Name" },
 			{ id = "size", head = "Size", align = "end", mono = true },

@@ -992,6 +992,8 @@ local function model(st)
 				kind = e.kind,
 				size = if e.kind == "dir" then "" else human(e.size),
 				mtime = when(e.mtime),
+				bytes = if e.kind == "dir" then -1 else (e.size or 0),
+				ts = e.mtime or 0,
 			})
 		end
 		local mapped = local_root(c.h)

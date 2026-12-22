@@ -298,3 +298,19 @@
 	opacity: 0.45;
 	pointer-events: none;
 }
+
+.fp-table .fp-sortable {
+	cursor: default;
+	user-select: none;
+	-webkit-user-select: none;
+}
+
+.fp-table .fp-sortable:hover,
+.fp-table .fp-sortable.on {
+	color: var(--t1);
+}
+
+.fp-table .fp-arrow {
+	margin-left: 4px;
+	font-size: 11px;
+}

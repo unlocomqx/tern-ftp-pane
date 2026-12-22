@@ -416,6 +416,107 @@ local function batch_label(verb: string, es): string
 	return verb .. " " .. #es .. " items"
 end
 
+-- What each remote file looked like when you last downloaded or uploaded it,
+-- so an upload can tell whether someone changed it on the server since.
+local function known_all(h): { [string]: any }
+	local ok, v = pcall(tern.kv.get, "known:" .. h.id)
+	if ok and type(v) == "table" then
+		return v
+	end
+	return {}
+end
+
+local function known_put(h, recs: { [string]: any })
+	if next(recs) == nil then
+		return
+	end
+	local k = known_all(h)
+	for r, v in recs do
+		k[r] = v
+	end
+	tern.kv.set("known:" .. h.id, k)
+end
+
+local STAT = 'cls -1d --classify -s --block-size=1 --date "--time-style=+<%s>"'
+
+local function remote_stat(h, paths: { string }, cb: ({ [string]: any }) -> ())
+	with_pw(h, function(pw)
+		local args = {}
+		for _, p in paths do
+			table.insert(args, qp(p))
+		end
+		lftp.run(h, pw, { "set cmd:fail-exit no", STAT .. " " .. table.concat(args, " ") }, LIST_TIMEOUT, function(r)
+			local out = {}
+			for line in string.gmatch(r.out or "", "[^\n]+") do
+				local size, t, name = string.match(line, "^%s*(%d+)%s+<(%-?%d+)>%s(.+)$")
+				if size and name then
+					name = string.gsub(name, "[@*=|]$", "")
+					out[name] = { s = tonumber(size), t = tonumber(t) }
+				end
+			end
+			cb(out)
+		end)
+	end)
+end
+
+local function remember(h, remotes: { string })
+	if #remotes > 0 then
+		remote_stat(h, remotes, function(now)
+			known_put(h, now)
+		end)
+	end
+end
+
+-- A yes/no the window asks; `run` or `cancel` follows the answer.
+local function ask(st, title: string, confirm: string, run: () -> (), cancel: (() -> ())?)
+	st.askRev = (st.askRev or 0) + 1
+	st.ask = { rev = st.askRev, title = title, confirm = confirm, run = run, cancel = cancel }
+	st.cx:render()
+end
+
+-- Runs `go` unless a file in `pairs_` changed on the server since you last
+-- had it; then asks first (the host's "Warn before overwriting" setting).
+local function guard_then(st, h, pairs_: { { string } }, go: () -> (), cancel: (() -> ())?)
+	if h.guard == false or #pairs_ == 0 then
+		go()
+		return
+	end
+	local base = known_all(h)
+	local check = {}
+	for _, p in pairs_ do
+		if base[p[2]] then
+			table.insert(check, p[2])
+		end
+	end
+	if #check == 0 then
+		go()
+		return
+	end
+	remote_stat(h, check, function(now)
+		if not alive(st) then
+			return
+		end
+		local changed = {}
+		for _, r in check do
+			local b, n = base[r], now[r]
+			if n and (n.s ~= b.s or n.t ~= b.t) then
+				table.insert(changed, basename(r))
+			end
+		end
+		if #changed == 0 then
+			go()
+			return
+		end
+		local what = if #changed == 1 then changed[1] else #changed .. " files"
+		ask(st, what .. " changed on the server since you last downloaded it. Overwrite it with your local copy?", "Overwrite", go, function()
+			status(st, "Upload skipped: " .. what .. " changed on the server", "warning")
+			if cancel then
+				cancel()
+			end
+		end)
+	end)
+end
+
 local function download(st, es, open_after: boolean)
 	local c = st.conn
 	local h = c.h
@@ -436,7 +537,7 @@ local function download(st, es, open_after: boolean)
 		else
 			pcall(tern.fs.mkdir, dirname(dest))
 			table.insert(cmds, "get " .. qp(remote) .. " -o " .. q(dest))
-			table.insert(files, { dest, remote })
+			table.insert(files, { dest, remote, if e.size and e.mtime then { s = e.size, t = e.mtime } else nil })
 		end
 	end
 	if #cmds == 0 then
@@ -447,16 +548,21 @@ local function download(st, es, open_after: boolean)
 		if not r.ok then
 			return
 		end
+		local recs = {}
 		for _, f in files do
 			mark_downloaded(st, f[1])
 			if under(f[1], scratch_dir(h)) then
 				c.scratch[f[1]] = f[2]
 			end
+			if f[3] then
+				recs[f[2]] = f[3]
+			end
 		end
+		known_put(h, recs)
 		if open_after then
 			st.cx:open(files[1][1])
 			if not h.auto then
-				status(st, "Opened " .. es[1].name .. ". Turn on Upload on save to send edits back", nil)
+				status(st, "Opened " .. es[1].name .. ". Turn on Upload on save in the host's settings to send edits back", nil)
 			end
 		end
 	end)
@@ -509,7 +615,142 @@ local function upload(st, es)
 	for _, m in mirrors do
 		table.insert(cmds, m)
 	end
-	job(st, batch_label("Uploading", es), cmds, XFER_TIMEOUT, function()
+	guard_then(st, h, pairs_, function()
+		job(st, batch_label("Uploading", es), cmds, XFER_TIMEOUT, function(r)
+			if r.ok then
+				local remotes = {}
+				for _, p in pairs_ do
+					table.insert(remotes, p[2])
+				end
+				remember(h, remotes)
+			end
+			list(st, c.cwd)
+		end)
+	end)
+end
+
+-- Files picked on the Mac go into the folder you're in.
+local function upload_new(st, paths: { string })
+	local c = st.conn
+	if not c then
+		return
+	end
+	local h = c.h
+	local existing = {}
+	for _, e in c.entries do
+		existing[e.name] = true
+	end
+	local pairs_, mirrors, names, clash = {}, {}, {}, {}
+	for _, p in paths do
+		p = string.gsub(p, "/+$", "")
+		if p ~= "" and tern.fs.exists(p) then
+			local name = basename(p)
+			local remote = join(c.cwd, name)
+			if pcall(tern.fs.list, p) then
+				table.insert(mirrors, "mirror -R --verbose=1 " .. exclude_args(h) .. " " .. q(p) .. " " .. qp(remote))
+			else
+				table.insert(pairs_, { p, remote })
+			end
+			table.insert(names, name)
+			if existing[name] then
+				table.insert(clash, name)
+			end
+		end
+	end
+	if #names == 0 then
+		status(st, "Nothing to upload", "warning")
+		return
+	end
+	local cmds = if #pairs_ > 0 then upload_cmds(h, pairs_) else {}
+	for _, m in mirrors do
+		table.insert(cmds, m)
+	end
+	local label = if #names == 1 then "Uploading " .. names[1] else "Uploading " .. #names .. " items"
+	local function go()
+		job(st, label, cmds, XFER_TIMEOUT, function(r)
+			if r.ok then
+				local remotes = {}
+				for _, p in pairs_ do
+					table.insert(remotes, p[2])
+				end
+				remember(h, remotes)
+			end
+			list(st, c.cwd)
+		end)
+	end
+	if #clash > 0 then
+		local what = if #clash == 1 then clash[1] else #clash .. " items"
+		ask(st, what .. " already exists in " .. c.cwd .. ". Replace it?", "Replace", go, function()
+			status(st, "Upload cancelled", nil)
+		end)
+	else
+		go()
+	end
+end
+
+local CHOOSE_FILES = {
+	"on run argv",
+	'set picked to choose file with prompt "Upload to the server" with multiple selections allowed',
+	'set out to ""',
+	"repeat with f in picked",
+	"set out to out & POSIX path of f & linefeed",
+	"end repeat",
+	"return out",
+	"end run",
+}
+
+local function pick_upload(st)
+	local c = st.conn
+	if not c or c.picking then
+		return
+	end
+	local argv = { "/usr/bin/osascript" }
+	for _, line in CHOOSE_FILES do
+		table.insert(argv, "-e")
+		table.insert(argv, line)
+	end
+	c.picking = true
+	tern.process.run(argv, { timeout_ms = 10 * 60 * 1000 }, function(r)
+		c.picking = false
+		if st.conn ~= c or not alive(st) then
+			return
+		end
+		if r.status == 0 then
+			local paths = {}
+			for line in string.gmatch(r.stdout or "", "[^\r\n]+") do
+				table.insert(paths, line)
+			end
+			upload_new(st, paths)
+		end
+		st.cx:render()
+	end)
+end
+
+local function rename(st, from: string, to: string)
+	local c = st.conn
+	to = trim(to)
+	if to == "" or to == from or string.find(to, "/", 1, true) then
+		if string.find(to, "/", 1, true) then
+			status(st, "A name can't contain /", "warning")
+		end
+		return
+	end
+	job(st, "Renaming " .. from, { "mv " .. qp(join(c.cwd, from)) .. " " .. qp(join(c.cwd, to)) }, LIST_TIMEOUT, function()
+		list(st, c.cwd)
+	end)
+end
+
+local function make_dir(st, name: string)
+	local c = st.conn
+	name = trim(name)
+	if name == "" then
+		return
+	end
+	if string.find(name, "/", 1, true) then
+		status(st, "A name can't contain /", "warning")
+		return
+	end
+	job(st, "Creating " .. name, { "mkdir " .. qp(join(c.cwd, name)) }, LIST_TIMEOUT, function()
 		list(st, c.cwd)
 	end)
 end
@@ -627,17 +868,24 @@ mv "$stamp.new" "$stamp"
 		end
 		c.pushing = true
 		local names = {}
+		local remotes = {}
 		for _, p in todo do
 			table.insert(names, basename(p[1]))
+			table.insert(remotes, p[2])
 		end
-		log(st, "Upload on save: " .. table.concat(names, ", "))
-		job(st, "Uploading " .. table.concat(names, ", "), upload_cmds(h, todo), XFER_TIMEOUT, function(res)
+		guard_then(st, h, todo, function()
+			log(st, "Upload on save: " .. table.concat(names, ", "))
+			job(st, "Uploading " .. table.concat(names, ", "), upload_cmds(h, todo), XFER_TIMEOUT, function(res)
+				c.pushing = false
+				if res.ok then
+					remember(h, remotes)
+					st.cx:toast("info", "Uploaded", table.concat(names, ", "))
+				else
+					st.cx:toast("error", "Upload failed", res.message)
+				end
+			end)
+		end, function()
 			c.pushing = false
-			if res.ok then
-				st.cx:toast("info", "Uploaded", table.concat(names, ", "))
-			else
-				st.cx:toast("error", "Upload failed", res.message)
-			end
 		end)
 		again()
 	end)
@@ -705,6 +953,8 @@ local function begin_edit(st, h)
 		hasPw = h ~= nil,
 		test = nil,
 		testing = false,
+		auto = h ~= nil and h.auto == true,
+		guard = h == nil or h.guard ~= false,
 	}
 	st.screen = "edit"
 end
@@ -722,6 +972,12 @@ local function apply_draft(st, draft)
 	end
 	if draft.proto == "sftp" or draft.proto == "ftp" or draft.proto == "ftps" then
 		e.proto = draft.proto
+	end
+	if draft.auto == "1" or draft.auto == "0" then
+		e.auto = draft.auto == "1"
+	end
+	if draft.guard == "1" or draft.guard == "0" then
+		e.guard = draft.guard == "1"
 	end
 	if draft.pwTouched == "1" then
 		e.pwTouched = true
@@ -742,6 +998,8 @@ local function edited_host(st)
 		remote = trim(v.remote),
 		["local"] = trim(v["local"]),
 		exclude = v.exclude,
+		auto = e.auto == true,
+		guard = e.guard ~= false,
 	}
 end
 
@@ -758,12 +1016,10 @@ local function save_edit(st)
 		old, idx = find_host(hosts, e.id)
 	end
 	if old then
-		h.auto = old.auto
 		h.used = old.used
 		hosts[idx] = h
 	else
 		h.id = new_id()
-		h.auto = false
 		table.insert(hosts, h)
 	end
 	save_hosts(hosts)
@@ -785,6 +1041,9 @@ local function save_edit(st)
 		local was = c.h
 		c.h = h
 		st.screen = "browse"
+		if h.auto and not was.auto then
+			pcall(tern.fs.remove, c.stamp)
+		end
 		if was.proto ~= h.proto or was.host ~= h.host or was.port ~= h.port or was.user ~= h.user or e.pwTouched then
 			list(st, c.cwd)
 		end
@@ -958,27 +1217,6 @@ local function remove_host(st, id: string)
 	st.hsel = nil
 end
 
-local function set_auto(st, on: boolean)
-	local c = st.conn
-	if not c then
-		return
-	end
-	c.h.auto = on
-	local hosts = load_hosts()
-	local h = find_host(hosts, c.h.id)
-	if h then
-		h.auto = on
-		save_hosts(hosts)
-	end
-	if on then
-		pcall(tern.fs.remove, c.stamp)
-		local where = local_root(c.h)
-		status(st, if where then "Upload on save: watching " .. short_local(where) else "Upload on save: watching files opened from here", "success")
-	else
-		status(st, "Upload on save off", nil)
-	end
-end
-
 local function activate(st, name: string)
 	local c = st.conn
 	local e = entry(st, name)
@@ -1013,6 +1251,8 @@ local function edit_model(e)
 		testing = e.testing == true,
 		pickingLocal = e.pickingLocal == true,
 		picked = e.picked,
+		auto = e.auto == true,
+		guard = e.guard ~= false,
 	}
 end
 
@@ -1027,6 +1267,7 @@ local function model(st)
 		fields = FIELDS,
 		sorts = tern.kv.get("sorts") or {},
 		complete = st.complete,
+		ask = if st.ask then { rev = st.ask.rev, title = st.ask.title, confirm = st.ask.confirm } else nil,
 	}
 	for _, h in st.hosts do
 		table.insert(m.hosts, {
@@ -1230,8 +1471,15 @@ local function on_browse(st, act: string, value: string?)
 	elseif act == "compare" then
 		sync(st, "down", true)
 		sync(st, "up", true)
-	elseif act == "auto" then
-		set_auto(st, not c.h.auto)
+	elseif act == "uploadpick" then
+		pick_upload(st)
+	elseif act == "mkdir" and value then
+		make_dir(st, value)
+	elseif act == "rename" and value then
+		local from, to = string.match(value, "^([^\t]+)\t(.*)$")
+		if from then
+			rename(st, from, to)
+		end
 	elseif value then
 		local es = {}
 		for name in string.gmatch(value, "[^\n]+") do
@@ -1287,6 +1535,16 @@ local function on_event(st, ev)
 		on_pick(st, act, value)
 	elseif scope == "browse" then
 		on_browse(st, act, value)
+	elseif scope == "ask" then
+		local a = st.ask
+		if a and tostring(a.rev) == value then
+			st.ask = nil
+			if act == "confirm" then
+				a.run()
+			elseif a.cancel then
+				a.cancel()
+			end
+		end
 	elseif scope == "ui" and act == "sort" and value then
 		local tbl, col, dir = string.match(value, "^(%w+):(%w+):(%w+)$")
 		if tbl then

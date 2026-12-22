@@ -19,8 +19,11 @@ local focusKey = nil
 local paneKey = nil
 local pendingConfirm = nil
 local lastEditRev = nil
+local prompt = nil
+local lastAskRev = nil
 local lastCwd = nil
 local draw
+local openPrompt
 
 local function send(u, scope: string, act: string, value: string?)
 	u.send(scope, act, value or "")
@@ -43,7 +46,13 @@ local function syncDrafts()
 	if e.rev ~= draftRev then
 		draftRev = e.rev
 		pickRev = 0
-		drafts = { proto = e.proto, pwTouched = "0", password = "" }
+		drafts = {
+			proto = e.proto,
+			pwTouched = "0",
+			password = "",
+			auto = if e.auto then "1" else "0",
+			guard = if e.guard then "1" else "0",
+		}
 		for k, v in e.vals do
 			drafts[k] = v
 		end
@@ -733,6 +742,25 @@ local function drawHosts(root)
 	statusLine(root)
 end
 
+-- A labelled checkbox with a hint under it.
+local function checkRow(parent, key: string, label: string, hint: string, on: boolean, click)
+	local row = kit.el(parent, key, "button", {
+		class = "fp-check" .. (if on then " on" else ""),
+		type = "button",
+		role = "checkbox",
+		["aria-checked"] = if on then "true" else "false",
+		on = { click = click },
+	})
+	local box = kit.el(row, "box", "span", { class = "fp-box" })
+	if on then
+		kit.glyph(box, "i", "check", "ico")
+	end
+	local txt = kit.el(row, "txt", "span", { class = "fp-check-txt" })
+	kit.el(txt, "l", "span", { class = "fp-check-l", text = label })
+	kit.el(txt, "h", "span", { class = "fp-help", text = hint })
+	return row
+end
+
 local function drawEdit(root)
 	local e = M.edit
 	head(root, if e.isNew then "New host" else "Edit host")
@@ -801,6 +829,15 @@ local function drawEdit(root)
 		end
 	end
 	focusKey = first
+	local opts = kit.el(root, "opts", "div", { class = "fp-opts" })
+	checkRow(opts, "auto", "Upload on save", "Send files to the server when you save them in the local folder, or files opened from the panel", drafts.auto == "1", function(u)
+		drafts.auto = if drafts.auto == "1" then "0" else "1"
+		view.render(u, "", nil, draw)
+	end)
+	checkRow(opts, "guard", "Warn before overwriting", "Ask before an upload replaces a file that changed on the server since you downloaded it", drafts.guard == "1", function(u)
+		drafts.guard = if drafts.guard == "1" then "0" else "1"
+		view.render(u, "", nil, draw)
+	end)
 	local result = kit.el(root, "result", "div", { class = "fp-status" })
 	if e.testing then
 		spinner(result, "spin")
@@ -887,9 +924,80 @@ local FILE_MENU = {
 	{ id = "openlocal", label = "Edit local file", icon = "pen", keys = "⌘↓" },
 	{ id = "download", label = "Download", icon = "download", keys = "⌃⌘D" },
 	{ id = "upload", label = "Upload local copy", icon = "push", keys = "⌃⌘U" },
+	{ id = "rename", label = "Rename", icon = "pen", keys = "F2" },
 	{ id = "copypath", label = "Copy path", icon = "copy", keys = "⇧⌘C" },
 	{ id = "delete", label = "Delete", icon = "trash", destructive = true, keys = "⌘⌫" },
 }
+
+local promptField = nil
+local navKey = nil
+
+openPrompt = function(u, kind: string, name: string?)
+	prompt = { kind = kind, name = name, value = name or "" }
+	view.render(u, "", nil, draw)
+	if promptField then
+		u.focus(promptField)
+	end
+end
+
+local function closePrompt(u)
+	prompt = nil
+	view.render(u, "", nil, draw)
+	if focusKey then
+		u.focus(focusKey)
+	end
+end
+
+local function submitPrompt(u)
+	local p = prompt
+	if not p then
+		return
+	end
+	if p.kind == "rename" then
+		send(u, "browse", "rename", p.name .. "\t" .. p.value)
+	else
+		send(u, "browse", "mkdir", p.value)
+	end
+	closePrompt(u)
+end
+
+local function drawPrompt(root)
+	promptField = nil
+	if not prompt then
+		return
+	end
+	local p = prompt
+	local dlg = kit.dialog(root, "prompt", {
+		class = "fp-prompt",
+		layer = "modal",
+		anchor = { target = navKey or root.key, side = "below", gap = 8, margin = 12, dismiss = true },
+	}, closePrompt)
+	kit.el(dlg, "t", "h3", { class = "fp-prompt-t", text = if p.kind == "rename" then "Rename " .. p.name else "New folder" })
+	local well = kit.el(dlg, "w", "div", { class = "fld mono" })
+	local f = kit.field(well, "in", {
+		class = "fld-in",
+		value = p.value,
+		spellcheck = "false",
+		placeholder = "Name",
+		keys = { escape = "cancel" },
+		on = {
+			input = function(_u, ev)
+				p.value = ev.value
+			end,
+			submit = function(u, ev)
+				p.value = ev.value
+				submitPrompt(u)
+			end,
+			shortcut = function(u)
+				closePrompt(u)
+			end,
+		},
+	})
+	promptField = f.key
+	local bar = kit.el(dlg, "bar", "div", { class = "fp-bar fp-prompt-bar" })
+	button(bar, "ok", if p.kind == "rename" then "Rename" else "Create", "check", { variant = "accent", click = submitPrompt })
+	button(bar, "cancel", "Cancel", nil, { variant = "quiet", click = closePrompt })
+end
 
 local function fileAction(u, names: { string }, act: string)
 	if #names == 0 then
@@ -898,6 +1006,10 @@ local function fileAction(u, names: { string }, act: string)
 	if act == "delete" then
 		local what = if #names == 1 then names[1] else #names .. " items"
 		confirmDelete(u, "Delete " .. what .. " on the server?", "browse", "delete", names)
+	elseif act == "rename" then
+		if #names == 1 then
+			openPrompt(u, "rename", names[1])
+		end
 	elseif act == "open" or act == "openlocal" then
 		if #names == 1 then
 			send(u, "browse", act, names[1])
@@ -922,6 +1034,7 @@ local function drawBrowse(root)
 		spinner(top, "spin")
 	end
 	local nav = kit.el(root, "nav", "div", { class = "fp-bar fp-nav" })
+	navKey = nav.key
 	button(nav, "hosts", "Hosts", "arrow-left", { variant = "quiet", click = function(u)
 		send(u, "browse", "hosts")
 	end })
@@ -933,6 +1046,12 @@ local function drawBrowse(root)
 	end })
 	button(nav, "root", "Root", "folder", { variant = "quiet", click = function(u)
 		send(u, "browse", "root")
+	end })
+	button(nav, "mkdir", nil, "folder-plus", { variant = "quiet", title = "New folder (⇧⌘N)", click = function(u)
+		openPrompt(u, "mkdir", nil)
+	end })
+	button(nav, "uploadnew", nil, "push", { variant = "quiet", busy = c.picking, title = "Upload files from your Mac into this folder", click = function(u)
+		send(u, "browse", "uploadpick")
 	end })
 	local tblKey
 	local addrIn = addressBar(nav, "browse", c.cwd, function()
@@ -976,7 +1095,7 @@ local function drawBrowse(root)
 			{ id = "mtime", head = "Modified", mono = true },
 		},
 		empty = if c.loading then "" else "Empty folder",
-		keys = { backspace = "up", r = "refresh", escape = "escape", ["cmd+backspace"] = "delete", ["cmd+delete"] = "delete", ["cmd+l"] = "address", ["ctrl+cmd+d"] = "download", ["ctrl+cmd+u"] = "upload", ["cmd+down"] = "openlocal", ["shift+cmd+c"] = "copypath" },
+		keys = { backspace = "up", r = "refresh", escape = "escape", ["cmd+backspace"] = "delete", ["cmd+delete"] = "delete", ["cmd+l"] = "address", ["ctrl+cmd+d"] = "download", ["ctrl+cmd+u"] = "upload", f2 = "rename", ["shift+f6"] = "rename", ["shift+cmd+n"] = "mkdir", ["cmd+down"] = "openlocal", ["shift+cmd+c"] = "copypath" },
 		onChange = redraw,
 		onKey = function(u, act, names)
 			if act == "escape" then
@@ -988,6 +1107,12 @@ local function drawBrowse(root)
 				end
 			elseif act == "delete" or act == "download" or act == "upload" or act == "copypath" then
 				fileAction(u, names, act)
+			elseif act == "rename" then
+				if s.cursor and s.set[s.cursor] then
+					openPrompt(u, "rename", s.cursor)
+				end
+			elseif act == "mkdir" then
+				openPrompt(u, "mkdir", nil)
 			elseif act == "openlocal" then
 				fileAction(u, if s.cursor and s.set[s.cursor] then { s.cursor } else names, act)
 			elseif act == "address" then
@@ -1004,7 +1129,7 @@ local function drawBrowse(root)
 			if #names > 1 then
 				menu = {}
 				for _, m in FILE_MENU do
-					if m.id ~= "open" and m.id ~= "openlocal" then
+					if m.id ~= "open" and m.id ~= "openlocal" and m.id ~= "rename" then
 						table.insert(menu, m)
 					end
 				end
@@ -1030,6 +1155,9 @@ local function drawBrowse(root)
 	button(acts, "upload", "Upload local copy", "push", { disabled = none, title = "Send your local copy of the selection to the server, replacing it there (⌃⌘U)", click = function(u)
 		fileAction(u, names, "upload")
 	end })
+	button(acts, "rename", "Rename", "pen", { variant = "quiet", disabled = #names ~= 1, title = "Rename (F2)", click = function(u)
+		openPrompt(u, "rename", names[1])
+	end })
 	button(acts, "delete", "Delete", "trash", { variant = "quiet", disabled = none, click = function(u)
 		fileAction(u, names, "delete")
 	end })
@@ -1042,6 +1170,9 @@ local function drawBrowse(root)
 	kit.el(map, "l", "span", { text = c.mapped or "No local folder" })
 	kit.el(map, "a", "span", { class = "muted", text = "  ⇄  " })
 	kit.el(map, "r", "span", { text = c.root })
+	if c.auto then
+		kit.el(map, "auto", "span", { class = "fp-tag", text = "Upload on save", title = "Change it in the host's settings (gear)" })
+	end
 	local need = if c.mapped then nil else "Set a local folder for this host first"
 	local sync = kit.el(dock, "sync", "div", { class = "fp-bar fp-sync" })
 	button(sync, "down", "Download all", "download", { busy = c.busyDown, disabled = need ~= nil, title = need, click = function(u)
@@ -1054,13 +1185,6 @@ local function drawBrowse(root)
 		send(u, "browse", "compare")
 		showLog = true
 	end })
-	button(sync, "auto", "Upload on save", if c.auto then "check" else nil, {
-		variant = if c.auto then "on" else nil,
-		pressed = c.auto,
-		click = function(u)
-			send(u, "browse", "auto")
-		end,
-	})
 	statusLine(dock)
 	if M.log ~= "" then
 		button(dock, "logbtn", if showLog then "Hide log" else "Show log", nil, { variant = "quiet", click = function(u)
@@ -1080,7 +1204,9 @@ draw = function(root)
 		on = { confirm = function(u, ev)
 			local pc = pendingConfirm
 			pendingConfirm = nil
-			if pc and ev.value == "confirm" then
+			if pc and pc.scope == "ask" then
+				send(u, "ask", if ev.value == "confirm" then "confirm" else "cancel", pc.id)
+			elseif pc and ev.value == "confirm" then
 				send(u, pc.scope, pc.act, pc.id)
 			end
 		end },
@@ -1093,6 +1219,7 @@ draw = function(root)
 		drawPick(pane)
 	elseif screen == "browse" and M.conn then
 		drawBrowse(pane)
+		drawPrompt(pane)
 	else
 		drawHosts(pane)
 	end
@@ -1127,6 +1254,12 @@ local function render(u)
 	end
 	lastScreen = screen
 	lastEditRev = editRev
+	local a = M.ask
+	if a and a.rev ~= lastAskRev and paneKey then
+		lastAskRev = a.rev
+		pendingConfirm = { scope = "ask", id = tostring(a.rev) }
+		u.confirm(paneKey, { title = a.title, confirm = a.confirm, destructive = true })
+	end
 end
 
 return {

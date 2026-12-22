@@ -120,3 +120,7 @@ Hosts and files take multiple selection like Tern's Files pane: ⌘-click toggle
 - Blank password with SFTP uses your SSH keys.
 - Upload all uses `mirror -R --only-newer`; nothing is ever deleted by sync.
 - Excludes default to `.git/, .idea/, .vscode/, node_modules/, .DS_Store`.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

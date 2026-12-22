@@ -21,6 +21,22 @@ links the folder instead, for development.
 
 Open it from the command palette: **FTP: Open panel** (or **New FTP block**).
 
+### Install with an agent
+
+Paste this into Claude Code, Codex or another coding agent running on your Mac:
+
+```text
+Install the FTP Pane plugin for the Tern terminal from https://github.com/unlocomqx/tern-ftp-pane.
+1. Check this is macOS and that `tern` is on PATH; stop and tell me if not.
+2. Read https://raw.githubusercontent.com/unlocomqx/tern-ftp-pane/main/install.sh before running it,
+   then run: curl -fsSL https://raw.githubusercontent.com/unlocomqx/tern-ftp-pane/main/install.sh | sh
+   (it installs lftp with Homebrew if missing, then runs `tern plugin install`).
+3. Confirm with `tern plugin list` that `ftp-pane` shows as ready, and show me any error.
+4. Tell me to open it from Tern's command palette with "FTP: Open panel".
+Don't ask me for FTP passwords or add hosts yourself: I'll add hosts in the panel, which keeps
+passwords in the macOS Keychain.
+```
+
 ## Keys
 
 | Screen | Keys |

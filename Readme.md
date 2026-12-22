@@ -45,6 +45,16 @@ Don't ask me for FTP passwords or add hosts yourself: I'll add hosts in the pane
 passwords in the macOS Keychain.
 ```
 
+## Try it locally
+
+`test.rebex.net` (user `demo`, password `password`) is read-only. For a server you can write to, run a throwaway SFTP container:
+
+```sh
+docker run -d --name ftp-pane-demo -p 2222:22 atmoz/sftp demo:demo:::upload
+```
+
+Then add a host: SFTP, host `localhost`, port `2222`, user `demo`, password `demo`, remote folder `/upload`, and any local folder. Remove it with `docker rm -f ftp-pane-demo`.
+
 ## Keys
 
 The form uses real text fields, so the usual macOS editing shortcuts (⌥←, ⌘A, ⇧-arrows…) work.

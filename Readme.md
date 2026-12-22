@@ -15,7 +15,7 @@ A side panel for SFTP, FTP and FTPS, a bit like WebStorm's Remote Host / Deploym
 - Map a remote folder to a local folder: Download all, Upload all, Compare (dry run both ways)
 - Upload on save: watches the mapped local folder (and files opened from the panel) and uploads changes
 
-<img src="docs/hosts.png" width="420" alt="Host list"> <img src="docs/edit.png" width="420" alt="Edit host form">
+<img src="docs/hosts-edit.png" alt="Host list and edit host form">
 
 ## Install
 

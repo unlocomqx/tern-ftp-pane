@@ -33,6 +33,9 @@ Open it from the command palette: **FTP: Open panel** (or **New FTP block**).
 
 Paste this into Claude Code, Codex or another coding agent running on your Mac:
 
+<details>
+<summary>Prompt: install</summary>
+
 ```text
 Install the FTP Pane plugin for the Tern terminal from https://github.com/unlocomqx/tern-ftp-pane.
 1. Check this is macOS and that `tern` is on PATH; stop and tell me if not.
@@ -44,6 +47,8 @@ Install the FTP Pane plugin for the Tern terminal from https://github.com/unloco
 Don't ask me for FTP passwords or add hosts yourself: I'll add hosts in the panel, which keeps
 passwords in the macOS Keychain.
 ```
+
+</details>
 
 ## Try it locally
 
@@ -58,6 +63,9 @@ Then add a host: SFTP, host `localhost`, port `2222`, user `demo`, password `dem
 ### Test with an agent
 
 Paste this into a coding agent on your Mac to set up the test server and check it works:
+
+<details>
+<summary>Prompt: set up a local test server</summary>
 
 ```text
 Set up a local, writable SFTP server for testing the FTP Pane plugin for Tern
@@ -83,6 +91,8 @@ Set up a local, writable SFTP server for testing the FTP Pane plugin for Tern
 Don't touch my other hosts or Keychain items. When I'm done, I can run:
 docker rm -f ftp-pane-demo
 ```
+
+</details>
 
 ## Keys
 

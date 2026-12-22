@@ -904,6 +904,14 @@ end
 local function drawBrowse(root)
 	local c = M.conn
 	local top = head(root, c.name)
+	kit.button(top, "edit", {
+		class = "btn sm quiet icon fp-gear",
+		title = "Edit host",
+		["aria-label"] = "Edit host",
+		on = { click = function(u)
+			send(u, "hosts", "edit", c.id)
+		end },
+	}, "gear")
 	if c.loading then
 		spinner(top, "spin")
 	end

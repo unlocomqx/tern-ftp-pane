@@ -780,6 +780,17 @@ local function save_edit(st)
 	st.screen = "hosts"
 	st.hsel = h.id
 	st.hosts = load_hosts()
+	local c = st.conn
+	if c and c.h.id == h.id then
+		local was = c.h
+		c.h = h
+		st.screen = "browse"
+		if was.proto ~= h.proto or was.host ~= h.host or was.port ~= h.port or was.user ~= h.user or e.pwTouched then
+			list(st, c.cwd)
+		end
+	elseif c then
+		st.screen = "browse"
+	end
 end
 
 local function test_edit(st)
@@ -1051,6 +1062,7 @@ local function model(st)
 		end
 		local mapped = local_root(c.h)
 		m.conn = {
+			id = c.h.id,
 			name = c.h.name or c.h.host,
 			cwd = c.cwd,
 			root = rroot(c.h),
@@ -1157,7 +1169,7 @@ end
 local function on_edit(st, act: string, value: string?)
 	if act == "cancel" then
 		st.edit = nil
-		st.screen = "hosts"
+		st.screen = if st.conn then "browse" else "hosts"
 		return
 	end
 	apply_draft(st, decode_draft(value))

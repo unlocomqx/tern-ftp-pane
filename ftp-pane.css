@@ -426,3 +426,12 @@
 	overflow: hidden;
 	outline: none;
 }
+
+.fp-head > .btn.fp-gear {
+	margin-left: -4px;
+	color: var(--t3);
+}
+
+.fp-head > .btn.fp-gear:hover {
+	color: var(--t1);
+}

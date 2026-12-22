@@ -2,12 +2,19 @@
 
 A side panel for SFTP, FTP and FTPS, a bit like WebStorm's Remote Host / Deployment panel.
 
+![Browsing a server](docs/browse.png)
+
 - Saved hosts (name, protocol, host, port, user, remote folder, local folder, excludes)
 - Passwords in the macOS Keychain (service `tern-ftp-pane`), never in plugin files
 - Browse remote folders; double-click a folder to enter it, a file to edit it in Tern
-- Right-click a row: open, download, upload, copy path, delete
+- Right-click a row: open, download, upload, copy path, delete (deletes ask first)
+- Pick the remote folder by browsing the server, and the local folder with the macOS folder dialog
 - Map a remote folder to a local folder: Download all, Upload all, Compare (dry run both ways)
 - Upload on save: watches the mapped local folder (and files opened from the panel) and uploads changes
+
+| Hosts | Edit host |
+| --- | --- |
+| ![Host list](docs/hosts.png) | ![Edit host form](docs/edit.png) |
 
 ## Install
 
@@ -39,11 +46,16 @@ passwords in the macOS Keychain.
 
 ## Keys
 
+The form uses real text fields, so the usual macOS editing shortcuts (⌥←, ⌘A, ⇧-arrows…) work.
+
 | Screen | Keys |
 | --- | --- |
-| Hosts | ↑/↓ select, Enter connect, `e` edit, `n` new |
-| Edit | Tab / ↑↓ next field, Enter save, Esc cancel |
-| Browse | ↑/↓ select, Enter or → open, ⌫ or ← up, `r` refresh, Esc back to hosts |
+| Hosts | ↑/↓ select, Return connect, ⌘⌫ delete, Esc clear selection |
+| Edit | Return save, Esc cancel |
+| Browse | ↑/↓ select, Return open, ⌫ up, `r` refresh, ⌘⌫ delete, Esc clear selection, then back to hosts |
+| Remote folder picker | ↑/↓ select, Return open, ⌫ up, Esc cancel |
+
+Hosts and files take multiple selection like Tern's Files pane: ⌘-click toggles a row, ⇧-click or ⇧↑/↓ extends, ⌘A selects all. Download, Upload, Delete and Copy path act on the whole selection in one batch.
 
 ## Notes
 

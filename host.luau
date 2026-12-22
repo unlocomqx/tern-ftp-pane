@@ -105,6 +105,36 @@ local function parent(p: string): string
 	return up
 end
 
+-- A typed address: absolute, ~-relative or relative to `cwd`; "." and ".." folded.
+local function resolve(cwd: string, input: string): string
+	local p = string.match(input, "^%s*(.-)%s*$") or ""
+	if p == "" then
+		return cwd
+	end
+	local first = string.sub(p, 1, 1)
+	if first ~= "/" and first ~= "~" then
+		p = join(cwd, p)
+	end
+	local base = if string.sub(p, 1, 1) == "/" then "/" else "~"
+	local rest = if base == "/" then string.sub(p, 2) else string.gsub(p, "^~/?", "")
+	local parts = {}
+	for seg in string.gmatch(rest, "[^/]+") do
+		if seg == ".." then
+			if #parts > 0 then
+				table.remove(parts)
+			elseif base == "~" then
+				return p
+			end
+		elseif seg ~= "." then
+			table.insert(parts, seg)
+		end
+	end
+	if #parts == 0 then
+		return base
+	end
+	return (if base == "/" then "/" else "~/") .. table.concat(parts, "/")
+end
+
 local function dirname(p: string): string
 	return string.match(p, "^(.*)/[^/]*$") or "."
 end
@@ -1107,6 +1137,8 @@ local function on_pick(st, act: string, value: string?)
 	end
 	if act == "open" and value then
 		pick_list(st, join(p.cwd, value))
+	elseif act == "go" and value then
+		pick_list(st, resolve(p.cwd, value))
 	elseif act == "up" then
 		pick_list(st, parent(p.cwd))
 	elseif act == "home" then
@@ -1127,6 +1159,8 @@ local function on_browse(st, act: string, value: string?)
 	end
 	if act == "hosts" then
 		disconnect(st)
+	elseif act == "go" and value then
+		list(st, resolve(c.cwd, value))
 	elseif act == "up" then
 		list(st, parent(c.cwd))
 	elseif act == "refresh" then

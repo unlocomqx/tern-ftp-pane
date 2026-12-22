@@ -90,6 +90,34 @@ local function button(parent, key: string, caption: string?, icon: string?, opts
 	return kit.button(parent, key, props, icon, caption)
 end
 
+-- An editable path: Return goes there, Esc returns to the list.
+local function addressBar(parent, scope: string, cwd: string, listKey: () -> string?)
+	local well = kit.el(parent, "addr", "div", { class = "fld mono fp-addr" })
+	return kit.field(well, "in", {
+		class = "fld-in",
+		type = "text",
+		value = cwd,
+		spellcheck = "false",
+		["aria-label"] = "Remote path",
+		keys = { escape = "back" },
+		on = {
+			submit = function(u, ev)
+				send(u, scope, "go", ev.value)
+				local k = listKey()
+				if k then
+					u.focus(k)
+				end
+			end,
+			shortcut = function(u)
+				local k = listKey()
+				if k then
+					u.focus(k)
+				end
+			end,
+		},
+	})
+end
+
 local function statusLine(parent)
 	local row = kit.el(parent, "status", "div", { class = "fp-status" })
 	if M.jobs > 0 then
@@ -593,7 +621,7 @@ end
 
 local function drawPick(root)
 	local p = M.pick
-	local top = head(root, "Choose remote folder", p.host .. "  " .. p.cwd)
+	local top = head(root, "Choose remote folder", p.host)
 	if p.loading then
 		spinner(top, "spin")
 	end
@@ -607,6 +635,10 @@ local function drawPick(root)
 	button(nav, "root", "/", nil, { variant = "quiet", click = function(u)
 		send(u, "pick", "rootdir")
 	end })
+	local tblKey
+	local addr = addressBar(nav, "pick", p.cwd, function()
+		return tblKey
+	end)
 	if p.err then
 		kit.el(root, "err", "div", { class = "fp-err", text = p.err })
 	end
@@ -616,9 +648,13 @@ local function drawPick(root)
 	end
 	local tbl = kit.table(root, "dirs", {
 		class = "sf-table fp-table",
-		keys = { backspace = "up", escape = "cancel" },
+		keys = { backspace = "up", escape = "cancel", ["cmd+l"] = "address" },
 		on = { shortcut = function(u, ev)
-			send(u, "pick", ev.value)
+			if ev.value == "address" then
+				u.focus(addr.key)
+			else
+				send(u, "pick", ev.value)
+			end
 		end },
 	}, { { id = "name", head = "Folder" } }, rows, {
 		selected = sel.pick,
@@ -633,6 +669,7 @@ local function drawPick(root)
 		end,
 		cell = iconCell("folder"),
 	})
+	tblKey = tbl.key
 	focusKey = tbl.key
 	local bar = kit.el(root, "bar", "div", { class = "fp-bar fp-acts" })
 	button(bar, "choose", "Use this folder", "check", { variant = "accent", busy = p.loading, disabled = p.err ~= nil, click = function(u)
@@ -670,7 +707,7 @@ end
 
 local function drawBrowse(root)
 	local c = M.conn
-	local top = head(root, c.name, c.cwd)
+	local top = head(root, c.name)
 	if c.loading then
 		spinner(top, "spin")
 	end
@@ -687,6 +724,10 @@ local function drawBrowse(root)
 	button(nav, "root", "Root", "folder", { variant = "quiet", click = function(u)
 		send(u, "browse", "root")
 	end })
+	local tblKey
+	local addr = addressBar(nav, "browse", c.cwd, function()
+		return tblKey
+	end)
 	if c.err then
 		kit.el(root, "err", "div", { class = "fp-err", text = c.err })
 	end
@@ -725,7 +766,7 @@ local function drawBrowse(root)
 			{ id = "mtime", head = "Modified", mono = true },
 		},
 		empty = if c.loading then "" else "Empty folder",
-		keys = { backspace = "up", r = "refresh", escape = "escape", ["cmd+backspace"] = "delete", ["cmd+delete"] = "delete" },
+		keys = { backspace = "up", r = "refresh", escape = "escape", ["cmd+backspace"] = "delete", ["cmd+delete"] = "delete", ["cmd+l"] = "address" },
 		onChange = redraw,
 		onKey = function(u, act, names)
 			if act == "escape" then
@@ -737,6 +778,8 @@ local function drawBrowse(root)
 				end
 			elseif act == "delete" then
 				fileAction(u, names, "delete")
+			elseif act == "address" then
+				u.focus(addr.key)
 			else
 				send(u, "browse", act)
 			end
@@ -760,6 +803,7 @@ local function drawBrowse(root)
 			fileAction(u, names, act)
 		end,
 	})
+	tblKey = tbl.key
 	focusKey = tbl.key
 
 	local names = selIds(s, rows)

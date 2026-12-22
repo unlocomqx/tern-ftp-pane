@@ -8,12 +8,17 @@ A side panel for SFTP, FTP and FTPS, a bit like WebStorm's Remote Host / Deploym
 - Passwords in the macOS Keychain (service `tern-ftp-pane`), never in plugin files
 - Browse remote folders; double-click a folder to enter it, a file to edit it in Tern
 - Select several rows (⌘-click, ⇧-click, ⌘A) and download, upload or delete them in one go
-- Upload new files from your Mac into the open folder, create folders and rename
+- Upload new files from your Mac into the open folder, create files and folders, and rename
+- Transfers show progress (current file, file count, time, and a percentage for single-file downloads) with a Stop button. Downloads go to a temp file first, so a stopped one never replaces your local copy
+- Filter the open folder as you type (⌘F)
+- Compare a file with its local copy: opens a unified diff in Tern
+- SSH session in this folder (SFTP hosts): opens a split below that logs in and `cd`s there
 - Warns before an upload replaces a file that changed on the server since you downloaded it
 - Upload local copy sends your local version of the selected items (from the mapped local folder) to the server, replacing it there
 - Click a column header to sort; click again to reverse. Folders stay on top, and the choice is remembered
 - Hosts show when you last connected and list the most recent first
-- Right-click a row: open, edit local file, download, upload local copy, copy path, delete (deletes ask first)
+- Right-click a row: open, edit local file, download, upload local copy, compare with local, rename, copy path, delete (deletes ask first)
+- Right-click empty space: new file, new folder, upload files, refresh, copy folder path
 - Pick the remote folder by browsing the server, and the local folder with the macOS folder dialog
 - Map a remote folder to a local folder: Download all, Upload all, Compare (dry run both ways)
 - Upload on save (a host setting): watches the mapped local folder (and files opened from the panel) and uploads changes
@@ -105,7 +110,7 @@ The form uses real text fields, so the usual macOS editing shortcuts (⌥←, �
 | --- | --- |
 | Hosts | ↑/↓ select, Return connect, ⌘⌫ delete, Esc clear selection |
 | Edit | Return save, Esc cancel |
-| Browse | ↑/↓ select, Return open, ⌘↓ edit local copy, ⌃⌘D download, ⌃⌘U upload local copy, ⇧⌘C copy path, F2 or ⇧F6 rename, ⇧⌘N new folder, ⌫ up, `r` refresh, ⌘⌫ delete, Esc clear selection, then back to hosts |
+| Browse | ↑/↓ select, Return open, ⌘↓ edit local copy, ⌃⌘D download, ⌃⌘U upload local copy, ⇧⌘C copy path, F2 or ⇧F6 rename, ⌥⌘N new file, ⇧⌘N new folder, ⌘F filter (Esc clears), ⌫ up, `r` refresh, ⌘⌫ delete, Esc clear selection, then back to hosts |
 | Remote folder picker | ↑/↓ select, Return open, ⌫ up, Esc cancel |
 | Address bar (browser and picker) | ⌘L focus, Return go, Esc back to the list. ⌃Space lists subfolders that filter as you type; ↑/↓ move, Tab or Return fills in the highlighted folder and shows its subfolders, Return right after that goes there, Esc closes |
 

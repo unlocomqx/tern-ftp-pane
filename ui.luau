@@ -180,7 +180,8 @@ local function addressBar(parent, scope: string, cwd: string, listKey: () -> str
 		keys.up, keys.down = "prev", "next"
 	end
 	local text = a.text or cwd
-	local input = kit.field(well, "in", {
+	local box = kit.el(well, "box", "div", { class = "fp-addr-box", title = text })
+	local input = kit.field(box, "in", {
 		class = "fld-in",
 		type = "text",
 		value = text,
@@ -249,6 +250,10 @@ local function addressBar(parent, scope: string, cwd: string, listKey: () -> str
 		},
 	})
 	fieldKey[scope] = input.key
+	local headPart, tailPart = string.match(text, "^(.+)(/[^/]+)/?$")
+	local shown = kit.el(box, "view", "div", { class = "fp-addr-view", ["aria-hidden"] = "true" })
+	kit.el(shown, "h", "span", { class = "fp-addr-head", text = headPart or "" })
+	kit.el(shown, "t", "span", { class = "fp-addr-tail", text = tailPart or text })
 	if not open then
 		local hint = kit.el(well, "hint", "span", { class = "fp-addr-hint", title = "Complete folder names", ["aria-hidden"] = "true" })
 		kit.kbds(hint, "k", COMPLETE_KEYS)
@@ -329,6 +334,18 @@ local function takeCompletion()
 end
 
 local function statusLine(parent)
+	if M.xfers and #M.xfers > 0 then
+		local list = kit.el(parent, "xfers", "div", { class = "fp-xfers" })
+		for _, x in M.xfers do
+			local row = kit.el(list, "x" .. x.id, "div", { class = "fp-xfer" })
+			spinner(row, "spin")
+			kit.el(row, "t", "span", { class = "fp-xfer-text mono", text = x.text })
+			button(row, "stop", "Stop", "stop", { variant = "quiet", title = "Stop this transfer", click = function(u)
+				send(u, "browse", "stop", x.id)
+			end })
+		end
+		return
+	end
 	local row = kit.el(parent, "status", "div", { class = "fp-status" })
 	if M.jobs > 0 then
 		spinner(row, "spin")
@@ -477,11 +494,22 @@ local function selTable(parent, key: string, class: string, s, opts)
 		keys[k] = v
 	end
 	local body
-	local box = kit.el(parent, key, "div", {
+	local box
+	box = kit.el(parent, key, "div", {
 		class = "sf-table selectable " .. class,
 		tabindex = "0",
 		keys = keys,
-		on = { shortcut = function(u, ev)
+		on = { contextmenu = if opts.blankMenu then function(u, ev)
+			if next(s.set) then
+				s.set = {}
+				opts.onChange(u)
+			end
+			u.menu(box.key, opts.blankMenu, { x = ev.clientX, y = ev.clientY })
+		end else nil, menu = if opts.onBlankPick then function(u, ev)
+			if ev.value and ev.value ~= "" then
+				opts.onBlankPick(u, ev.value)
+			end
+		end else nil, shortcut = function(u, ev)
 			local act = ev.value
 			if string.sub(act, 1, 4) ~= "sel." then
 				if opts.onKey then
@@ -924,10 +952,22 @@ local FILE_MENU = {
 	{ id = "openlocal", label = "Edit local file", icon = "pen", keys = "⌘↓" },
 	{ id = "download", label = "Download", icon = "download", keys = "⌃⌘D" },
 	{ id = "upload", label = "Upload local copy", icon = "push", keys = "⌃⌘U" },
+	{ id = "difflocal", label = "Compare with local", icon = "diff" },
 	{ id = "rename", label = "Rename", icon = "pen", keys = "F2" },
 	{ id = "copypath", label = "Copy path", icon = "copy", keys = "⇧⌘C" },
 	{ id = "delete", label = "Delete", icon = "trash", destructive = true, keys = "⌘⌫" },
 }
+
+local BLANK_MENU = {
+	{ id = "mkfile", label = "New file", icon = "file-plus", keys = "⌥⌘N" },
+	{ id = "mkdir", label = "New folder", icon = "folder", keys = "⇧⌘N" },
+	{ id = "uploadpick", label = "Upload files…", icon = "push" },
+	{ id = "refresh", label = "Refresh", icon = "repeat", keys = "R" },
+	{ id = "copycwd", label = "Copy folder path", icon = "copy" },
+}
+
+local filter = { cwd = nil, text = "", open = false }
+local filterKey = nil
 
 local promptField = nil
 local navKey = nil
@@ -956,7 +996,7 @@ local function submitPrompt(u)
 	if p.kind == "rename" then
 		send(u, "browse", "rename", p.name .. "\t" .. p.value)
 	else
-		send(u, "browse", "mkdir", p.value)
+		send(u, "browse", p.kind, p.value)
 	end
 	closePrompt(u)
 end
@@ -972,7 +1012,7 @@ local function drawPrompt(root)
 		layer = "modal",
 		anchor = { target = navKey or root.key, side = "below", gap = 8, margin = 12, dismiss = true },
 	}, closePrompt)
-	kit.el(dlg, "t", "h3", { class = "fp-prompt-t", text = if p.kind == "rename" then "Rename " .. p.name else "New folder" })
+	kit.el(dlg, "t", "h3", { class = "fp-prompt-t", text = if p.kind == "rename" then "Rename " .. p.name elseif p.kind == "mkfile" then "New file" else "New folder" })
 	local well = kit.el(dlg, "w", "div", { class = "fld mono" })
 	local f = kit.field(well, "in", {
 		class = "fld-in",
@@ -1010,7 +1050,7 @@ local function fileAction(u, names: { string }, act: string)
 		if #names == 1 then
 			openPrompt(u, "rename", names[1])
 		end
-	elseif act == "open" or act == "openlocal" then
+	elseif act == "open" or act == "openlocal" or act == "difflocal" then
 		if #names == 1 then
 			send(u, "browse", act, names[1])
 		end
@@ -1053,6 +1093,19 @@ local function drawBrowse(root)
 	button(nav, "uploadnew", nil, "push", { variant = "quiet", busy = c.picking, title = "Upload files from your Mac into this folder", click = function(u)
 		send(u, "browse", "uploadpick")
 	end })
+	if c.ssh then
+		button(nav, "ssh", nil, "terminal", { variant = "quiet", title = "Open an SSH session in this folder", click = function(u)
+			send(u, "browse", "ssh")
+		end })
+	end
+	button(nav, "filter", nil, "search", { variant = if filter.open then nil else "quiet", title = "Filter this folder (⌘F)", click = function(u)
+		filter.open = not filter.open
+		filter.text = ""
+		view.render(u, "", nil, draw)
+		if filter.open and filterKey then
+			u.focus(filterKey)
+		end
+	end })
 	local tblKey
 	local addrIn = addressBar(nav, "browse", c.cwd, function()
 		return tblKey
@@ -1060,8 +1113,65 @@ local function drawBrowse(root)
 	if c.err then
 		kit.el(root, "err", "div", { class = "fp-err", text = c.err })
 	end
+	if filter.cwd ~= c.cwd then
+		filter.cwd, filter.text, filter.open = c.cwd, "", false
+	end
+	local function redrawAll(u)
+		view.render(u, "", nil, draw)
+	end
+	local function closeFilter(u)
+		filter.text, filter.open = "", false
+		redrawAll(u)
+		if tblKey then
+			u.focus(tblKey)
+		end
+	end
+	if filter.open then
+		local fbar = kit.el(root, "filter", "div", { class = "fld fp-filter" })
+		kit.glyph(fbar, "i", "search", "ico fp-filter-ico")
+		local fin = kit.field(fbar, "in", {
+			class = "fld-in",
+			type = "text",
+			value = filter.text,
+			spellcheck = "false",
+			placeholder = "Filter this folder",
+			["aria-label"] = "Filter files",
+			keys = { escape = "close", down = "list" },
+			on = {
+				input = function(u, ev)
+					filter.text = ev.value
+					redrawAll(u)
+				end,
+				submit = function(u)
+					if tblKey then
+						u.focus(tblKey)
+					end
+				end,
+				shortcut = function(u, ev)
+					if ev.value == "close" then
+						closeFilter(u)
+					elseif tblKey then
+						u.focus(tblKey)
+					end
+				end,
+			},
+		})
+		filterKey = fin.key
+		kit.button(fbar, "x", {
+			class = "btn sm quiet icon",
+			title = "Clear filter (Esc)",
+			["aria-label"] = "Clear filter",
+			on = { click = closeFilter },
+		}, "x")
+	else
+		filterKey = nil
+	end
+	local needle = string.lower(filter.text or "")
 	local rows = {}
 	for _, e in c.entries do
+		if needle ~= "" and not string.find(string.lower(e.name), needle, 1, true) then
+			continue
+		end
 		table.insert(rows, {
 			id = e.name,
 			icon = if e.kind == "dir" then "folder" elseif e.kind == "link" then "link" else "file",
@@ -1094,14 +1204,16 @@ local function drawBrowse(root)
 			{ id = "size", head = "Size", align = "end", mono = true },
 			{ id = "mtime", head = "Modified", mono = true },
 		},
-		empty = if c.loading then "" else "Empty folder",
-		keys = { backspace = "up", r = "refresh", escape = "escape", ["cmd+backspace"] = "delete", ["cmd+delete"] = "delete", ["cmd+l"] = "address", ["ctrl+cmd+d"] = "download", ["ctrl+cmd+u"] = "upload", f2 = "rename", ["shift+f6"] = "rename", ["shift+cmd+n"] = "mkdir", ["cmd+down"] = "openlocal", ["shift+cmd+c"] = "copypath" },
+		empty = if c.loading then "" elseif needle ~= "" then "No matches" else "Empty folder",
+		keys = { backspace = "up", r = "refresh", escape = "escape", ["cmd+backspace"] = "delete", ["cmd+delete"] = "delete", ["cmd+l"] = "address", ["ctrl+cmd+d"] = "download", ["ctrl+cmd+u"] = "upload", f2 = "rename", ["shift+f6"] = "rename", ["shift+cmd+n"] = "mkdir", ["alt+cmd+n"] = "mkfile", ["cmd+f"] = "filter", ["cmd+down"] = "openlocal", ["shift+cmd+c"] = "copypath" },
 		onChange = redraw,
 		onKey = function(u, act, names)
 			if act == "escape" then
 				if #names > 0 then
 					s.set = {}
 					redraw(u)
+				elseif filter.open then
+					closeFilter(u)
 				else
 					send(u, "browse", "hosts")
 				end
@@ -1111,12 +1223,18 @@ local function drawBrowse(root)
 				if s.cursor and s.set[s.cursor] then
 					openPrompt(u, "rename", s.cursor)
 				end
-			elseif act == "mkdir" then
-				openPrompt(u, "mkdir", nil)
+			elseif act == "mkdir" or act == "mkfile" then
+				openPrompt(u, act, nil)
 			elseif act == "openlocal" then
 				fileAction(u, if s.cursor and s.set[s.cursor] then { s.cursor } else names, act)
 			elseif act == "address" then
 				u.focus(addrIn.key)
+			elseif act == "filter" then
+				filter.open = true
+				redraw(u)
+				if filterKey then
+					u.focus(filterKey)
+				end
 			else
 				send(u, "browse", act)
 			end
@@ -1129,7 +1247,7 @@ local function drawBrowse(root)
 			if #names > 1 then
 				menu = {}
 				for _, m in FILE_MENU do
-					if m.id ~= "open" and m.id ~= "openlocal" and m.id ~= "rename" then
+					if m.id ~= "open" and m.id ~= "openlocal" and m.id ~= "rename" and m.id ~= "difflocal" then
 						table.insert(menu, m)
 					end
 				end
@@ -1138,6 +1256,14 @@ local function drawBrowse(root)
 		end,
 		onMenuPick = function(u, names, act)
 			fileAction(u, names, act)
+		end,
+		blankMenu = BLANK_MENU,
+		onBlankPick = function(u, act)
+			if act == "mkdir" or act == "mkfile" then
+				openPrompt(u, act, nil)
+			else
+				send(u, "browse", act)
+			end
 		end,
 	})
 	tblKey = tbl.key

@@ -61,6 +61,8 @@ local function preamble(h, pw: string?): { string }
 		"set net:timeout 20",
 		"set net:reconnect-interval-base 3",
 		"set xfer:clobber yes",
+		"set xfer:use-temp-file yes",
+		'set xfer:temp-file-name ".in.*"',
 		"set sftp:auto-confirm no",
 		"set ftp:passive-mode yes",
 	}
@@ -88,7 +90,7 @@ local function preamble(h, pw: string?): { string }
 	return lines
 end
 
-export type Result = { ok: boolean, out: string, err: string, message: string, hostkey: boolean? }
+export type Result = { ok: boolean, out: string, err: string, message: string, hostkey: boolean?, cancelled: boolean? }
 
 local function last_line(s: string): string?
 	local last
@@ -100,7 +102,7 @@ local function last_line(s: string): string?
 	return last
 end
 
-function M.run(h, pw: string?, cmds: { string }, timeout_ms: number, cb: (Result) -> ())
+function M.run(h, pw: string?, cmds: { string }, timeout_ms: number, cb: (Result) -> (), on_out: ((string) -> ())?): any
 	local lines = preamble(h, pw)
 	for _, c in cmds do
 		table.insert(lines, c)
@@ -109,34 +111,70 @@ function M.run(h, pw: string?, cmds: { string }, timeout_ms: number, cb: (Result
 	for _, l in lines do
 		if string.find(l, "[%z\r\n]") then
 			cb({ ok = false, out = "", err = "", message = "Names can't contain line breaks" })
-			return
+			return nil
 		end
 	end
-	local ok, err = pcall(function()
-		tern.process.run({ M.bin }, { stdin = table.concat(lines, "\n") .. "\n", timeout_ms = timeout_ms }, function(r)
-			local out = scrub(r.stdout or "", pw)
-			local e = scrub(r.stderr or "", pw)
-			local success = r.status == 0
+	local out, errs = {}, {}
+	local finished, timed_out, cancelled = false, false, false
+	local timer
+	local ok, child = pcall(tern.process.spawn, { M.bin }, {
+		stdout = function(line)
+			line = scrub(line, pw)
+			table.insert(out, line)
+			if on_out then
+				on_out(line)
+			end
+		end,
+		stderr = function(line)
+			table.insert(errs, scrub(line, pw))
+		end,
+		exit = function(res)
+			finished = true
+			if timer then
+				timer:cancel()
+			end
+			local o = table.concat(out, "\n")
+			local e = table.concat(errs, "\n")
+			local success = res.status == 0
 			local msg
-			if r.timed_out then
+			if cancelled then
+				msg = "Stopped"
+			elseif timed_out then
 				msg = "Timed out"
 			elseif success then
 				msg = "Done"
 			else
-				msg = last_line(e) or last_line(out) or ("lftp exited " .. tostring(r.status))
+				msg = last_line(e) or last_line(o) or ("lftp exited " .. tostring(res.status))
 			end
 			local hostkey = not success and string.find(e, "Host key verification failed", 1, true) ~= nil
-			cb({ ok = success, out = out, err = e, message = msg, hostkey = hostkey })
-		end)
-	end)
+			cb({ ok = success, out = o, err = e, message = msg, hostkey = hostkey, cancelled = cancelled })
+		end,
+	})
 	if not ok then
 		cb({
 			ok = false,
 			out = "",
-			err = tostring(err),
+			err = tostring(child),
 			message = "Can't start lftp (" .. M.bin .. "). Install it with: brew install lftp",
 		})
+		return nil
 	end
+	child:write(table.concat(lines, "\n") .. "\n")
+	child:close_stdin()
+	timer = tern.timer(timeout_ms, function()
+		if not finished then
+			timed_out = true
+			child:kill("terminate")
+		end
+	end)
+	return {
+		stop = function()
+			if not finished then
+				cancelled = true
+				child:kill("terminate")
+			end
+		end,
+	}
 end
 
 export type Entry = { name: string, kind: string, size: number?, mtime: number? }

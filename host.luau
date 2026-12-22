@@ -344,16 +344,26 @@ end
 -- lftp.run, but an unknown SFTP host key asks to trust it and retries.
 local keywait: { [string]: { () -> () } } = {}
 
-local function run(st, h, pw: string?, cmds: { string }, timeout: number, cb: (any) -> ())
-	lftp.run(h, pw, cmds, timeout, function(r)
+local function run(st, h, pw: string?, cmds: { string }, timeout: number, cb: (any) -> (), on_out: ((string) -> ())?): any
+	local cur
+	local stopped = false
+	local proxy = {
+		stop = function()
+			stopped = true
+			if cur then
+				cur.stop()
+			end
+		end,
+	}
+	cur = lftp.run(h, pw, cmds, timeout, function(r)
 		if not r.hostkey or not alive(st) then
 			cb(r)
 			return
 		end
 		local id = h.proto .. "://" .. h.host .. ":" .. tostring(h.port or 22)
 		local function retry(trusted: boolean)
-			if trusted then
-				lftp.run(h, pw, cmds, timeout, cb)
+			if trusted and not stopped then
+				cur = lftp.run(h, pw, cmds, timeout, cb, on_out)
 			else
 				cb(r)
 			end
@@ -392,11 +402,58 @@ local function run(st, h, pw: string?, cmds: { string }, timeout: number, cb: (a
 				end, "First connection to this server. Check its key fingerprint:\n" .. (info.fingerprint or "unknown"))
 			end
 		end)
+	end, on_out)
+	return proxy
+end
+
+-- Transfers in flight: the file lftp is on, how many so far, and for a
+-- download of known size, how far the local copy has grown.
+local function xfer_tick(st, x)
+	if x.done or not alive(st) then
+		return
+	end
+	local f = x.current and x.meta[x.current]
+	if f and f.size and f.size > 0 then
+		local tmp = dirname(f.dest) .. "/.in." .. basename(f.dest)
+		tern.process.run({ "/usr/bin/stat", "-f", "%z", tmp }, { timeout_ms = 2000 }, function(r)
+			local n = tonumber(string.match(r.stdout or "", "%d+"))
+			if n and not x.done then
+				x.pct = math.min(99, math.floor(n * 100 / f.size))
+			end
+		end)
+	else
+		x.pct = nil
+	end
+	st.cx:render()
+	tern.timer(1000, function()
+		xfer_tick(st, x)
 	end)
 end
 
+local function xfer_text(x): string
+	local parts = { x.label }
+	local cur = x.current
+	if cur and (x.label == "Downloading " .. cur or x.label == "Opening " .. cur or x.label == "Uploading " .. cur) then
+		if x.pct then
+			parts[1] ..= " " .. x.pct .. "%"
+		end
+	elseif x.current then
+		table.insert(parts, x.current .. (if x.pct then " " .. x.pct .. "%" else ""))
+	end
+	if x.files > 1 then
+		table.insert(parts, x.files .. " files")
+	end
+	local secs = math.floor((tern.now() - x.started) / 1000)
+	if secs >= 1 then
+		table.insert(parts, if secs < 60 then secs .. "s" else string.format("%dm %02ds", secs // 60, secs % 60))
+	end
+	return table.concat(parts, " · ")
+end
+
 -- Runs lftp commands for the connected host, tracking a busy label.
-local function job(st, label: string, cmds: { string }, timeout: number, done: ((any) -> ())?)
+-- `meta` maps a file name lftp reports to its local path and size, which
+-- turns a transfer into one that shows progress and can be stopped.
+local function job(st, label: string, cmds: { string }, timeout: number, done: ((any) -> ())?, meta: { [string]: any }?)
 	local c = st.conn
 	if not c then
 		return
@@ -405,13 +462,23 @@ local function job(st, label: string, cmds: { string }, timeout: number, done: (
 	st.jobs += 1
 	st.active[label] = (st.active[label] or 0) + 1
 	status(st, label .. "…", "pending")
+	local x
+	if meta then
+		st.xferRev = (st.xferRev or 0) + 1
+		x = { id = tostring(st.xferRev), label = label, meta = meta, files = 0, started = tern.now() }
+		st.xfers[x.id] = x
+	end
 	st.cx:render()
 	with_pw(h, function(pw)
-		run(st, h, pw, cmds, timeout, function(r)
+		local handle = run(st, h, pw, cmds, timeout, function(r)
 			st.jobs -= 1
 			st.active[label] = (st.active[label] or 1) - 1
 			if st.active[label] <= 0 then
 				st.active[label] = nil
+			end
+			if x then
+				x.done = true
+				st.xfers[x.id] = nil
 			end
 			if not alive(st) then
 				return
@@ -419,7 +486,9 @@ local function job(st, label: string, cmds: { string }, timeout: number, done: (
 			if r.out ~= "" and label ~= "Listing" then
 				log(st, r.out)
 			end
-			if not r.ok then
+			if r.cancelled then
+				status(st, label .. ": stopped", "warning")
+			elseif not r.ok then
 				log(st, r.err)
 				status(st, label .. " failed: " .. r.message, "error")
 			else
@@ -429,8 +498,26 @@ local function job(st, label: string, cmds: { string }, timeout: number, done: (
 				done(r)
 			end
 			st.cx:render()
-		end)
+		end, if x then function(line)
+			local name = string.match(line, "^Transferring file `(.*)'$")
+			if name then
+				x.current = name
+				x.files += 1
+				x.pct = nil
+			end
+		end else nil)
+		if x then
+			x.handle = handle
+			xfer_tick(st, x)
+		end
 	end)
+end
+
+local function stop_xfer(st, id: string)
+	local x = st.xfers[id]
+	if x and x.handle then
+		x.handle.stop()
+	end
 end
 
 ---------------------------------------------------------------- remote actions
@@ -577,7 +664,7 @@ end
 local function download(st, es, open_after: boolean)
 	local c = st.conn
 	local h = c.h
-	local cmds, files = {}, {}
+	local cmds, files, meta = {}, {}, {}
 	for _, e in es do
 		local remote = join(c.cwd, e.name)
 		local dest = local_for(h, remote)
@@ -593,7 +680,9 @@ local function download(st, es, open_after: boolean)
 			table.insert(cmds, "mirror --verbose=1 " .. exclude_args(h) .. " " .. qp(remote) .. " " .. q(dest))
 		else
 			pcall(tern.fs.mkdir, dirname(dest))
+			table.insert(cmds, "echo " .. q("Transferring file `" .. e.name .. "'"))
 			table.insert(cmds, "get " .. qp(remote) .. " -o " .. q(dest))
+			meta[e.name] = { dest = dest, size = e.size }
 			table.insert(files, { dest, remote, if e.size and e.mtime then { s = e.size, t = e.mtime } else nil })
 		end
 	end
@@ -601,8 +690,41 @@ local function download(st, es, open_after: boolean)
 		return
 	end
 	open_after = open_after and #es == 1 and #files == 1
+	local incoming = {}
+	for _, f in files do
+		table.insert(incoming, f[1])
+	end
+	for _, e in es do
+		if e.kind == "dir" then
+			local d = local_for(h, join(c.cwd, e.name))
+			if d then
+				table.insert(incoming, d .. "/")
+			end
+		end
+	end
+	for _, p in incoming do
+		c.incoming[p] = (c.incoming[p] or 0) + 1
+	end
 	job(st, batch_label(if open_after then "Opening" else "Downloading", es), cmds, XFER_TIMEOUT, function(r)
+		for _, p in incoming do
+			c.incoming[p] = (c.incoming[p] or 1) - 1
+			if c.incoming[p] <= 0 then
+				c.incoming[p] = nil
+			end
+		end
+		for _, f in files do
+			mark_downloaded(st, f[1])
+		end
+		if #files < #incoming then
+			pcall(tern.fs.write, c.stamp, "")
+		end
 		if not r.ok then
+			for _, f in files do
+				local tmp = dirname(f[1]) .. "/.in." .. basename(f[1])
+				if tern.fs.exists(tmp) then
+					pcall(tern.fs.remove, tmp)
+				end
+			end
 			return
 		end
 		local recs = {}
@@ -622,7 +744,7 @@ local function download(st, es, open_after: boolean)
 				status(st, "Opened " .. es[1].name .. ". Turn on Upload on save in the host's settings to send edits back", nil)
 			end
 		end
-	end)
+	end, meta)
 end
 
 local function upload_cmds(h, pairs_: { { string } }): { string }
@@ -637,6 +759,7 @@ local function upload_cmds(h, pairs_: { { string } }): { string }
 	end
 	table.insert(cmds, "set cmd:fail-exit yes")
 	for _, p in pairs_ do
+		table.insert(cmds, "echo " .. q("Transferring file `" .. basename(p[2]) .. "'"))
 		table.insert(cmds, "put " .. q(p[1]) .. " -o " .. qp(p[2]))
 	end
 	return cmds
@@ -682,7 +805,7 @@ local function upload(st, es)
 				remember(h, remotes)
 			end
 			list(st, c.cwd)
-		end)
+		end, {})
 	end)
 end
 
@@ -733,7 +856,7 @@ local function upload_new(st, paths: { string })
 				remember(h, remotes)
 			end
 			list(st, c.cwd)
-		end)
+		end, {})
 	end
 	if #clash > 0 then
 		local what = if #clash == 1 then clash[1] else #clash .. " items"
@@ -812,6 +935,85 @@ local function make_dir(st, name: string)
 	end)
 end
 
+-- Fetches the server's copy beside the local one and opens a unified diff.
+local function compare_local(st, e)
+	local c = st.conn
+	local h = c.h
+	if e.kind ~= "file" then
+		status(st, "Compare works on files", "warning")
+		return
+	end
+	local remote = join(c.cwd, e.name)
+	local src = local_for(h, remote)
+	if not src then
+		local sc = scratch_for(h, remote)
+		if c.scratch[sc] then
+			src = sc
+		end
+	end
+	if not src or not tern.fs.exists(src) then
+		status(st, "No local copy of " .. e.name, "warning")
+		return
+	end
+	local dir = tern.plugin.data .. "/compare/" .. h.id
+	pcall(tern.fs.mkdir, dir)
+	local tmp = dir .. "/" .. e.name
+	job(st, "Comparing " .. e.name, { "get " .. qp(remote) .. " -o " .. q(tmp) }, XFER_TIMEOUT, function(r)
+		if not r.ok then
+			return
+		end
+		tern.process.run({ "/usr/bin/diff", "-u", "--label", "local: " .. src, "--label", "remote: " .. remote, src, tmp }, { timeout_ms = 20000 }, function(d)
+			if not alive(st) then
+				return
+			end
+			if d.status == 0 then
+				status(st, e.name .. ": same as your local copy", "success")
+			elseif d.status == 1 then
+				local out = dir .. "/" .. e.name .. ".diff"
+				local ok = pcall(tern.fs.write, out, d.stdout)
+				if ok then
+					st.cx:open(out)
+					status(st, "Compared " .. e.name .. " (local → remote)", nil)
+				else
+					status(st, "Couldn't write the diff", "error")
+				end
+			else
+				status(st, "Compare failed: " .. (string.match(d.stderr or "", "[^\n]+") or "diff error"), "error")
+			end
+			st.cx:render()
+		end)
+	end)
+end
+
+-- An empty file in the folder you're in, opened for editing.
+local function make_file(st, name: string)
+	local c = st.conn
+	name = trim(name)
+	if name == "" then
+		return
+	end
+	if string.find(name, "/", 1, true) then
+		status(st, "A name can't contain /", "warning")
+		return
+	end
+	for _, e in c.entries do
+		if e.name == name then
+			status(st, name .. " already exists", "warning")
+			return
+		end
+	end
+	local empty = tern.plugin.data .. "/empty"
+	pcall(tern.fs.mkdir, tern.plugin.data)
+	pcall(tern.fs.write, empty, "")
+	job(st, "Creating " .. name, { "put " .. q(empty) .. " -o " .. qp(join(c.cwd, name)) }, LIST_TIMEOUT, function(r)
+		if r.ok then
+			remember(c.h, { join(c.cwd, name) })
+			download(st, { { name = name, kind = "file" } }, true)
+		end
+		list(st, c.cwd)
+	end)
+end
+
 local function delete(st, es)
 	local c = st.conn
 	local cmds = {}
@@ -843,7 +1045,18 @@ local function sync(st, dir: string, dry: boolean)
 		label = if dry then "Compare (local → remote)" else "Upload all"
 	end
 	log(st, "— " .. label .. " —")
+	local guard = if dir == "down" and not dry then lr .. "/" else nil
+	if guard then
+		c.incoming[guard] = (c.incoming[guard] or 0) + 1
+	end
 	job(st, label, { cmd }, XFER_TIMEOUT, function(r)
+		if guard then
+			c.incoming[guard] = (c.incoming[guard] or 1) - 1
+			if c.incoming[guard] <= 0 then
+				c.incoming[guard] = nil
+			end
+			pcall(tern.fs.write, c.stamp, "")
+		end
 		if dry and r.ok then
 			local n = 0
 			for line in string.gmatch(r.out, "[^\r\n]+") do
@@ -856,7 +1069,7 @@ local function sync(st, dir: string, dry: boolean)
 		elseif not dry and r.ok and dir == "up" then
 			list(st, c.cwd)
 		end
-	end)
+	end, if dry then nil else {})
 end
 
 ---------------------------------------------------------------- upload on save
@@ -892,7 +1105,7 @@ stamp="$1"; shift
 [ -f "$stamp" ] || { touch "$stamp"; exit 0; }
 touch "$stamp.new"
 for d in "$@"; do
-  [ -d "$d" ] && find "$d" -type f -newer "$stamp" ! -path "*/.git/*" ! -path "*/node_modules/*" 2>/dev/null
+  [ -d "$d" ] && find "$d" -type f -newer "$stamp" ! -name ".in.*" ! -path "*/.git/*" ! -path "*/node_modules/*" 2>/dev/null
 done
 mv "$stamp.new" "$stamp"
 ]]
@@ -909,6 +1122,16 @@ mv "$stamp.new" "$stamp"
 		for path in string.gmatch(r.stdout or "", "[^\r\n]+") do
 			local t = c.skip[path]
 			if t and now - t < SKIP_MS then
+				continue
+			end
+			local busy = false
+			for p in c.incoming do
+				if path == p or (string.sub(p, -1) == "/" and string.sub(path, 1, #p) == p) then
+					busy = true
+					break
+				end
+			end
+			if busy then
 				continue
 			end
 			local remote = c.scratch[path] or remote_for(h, path)
@@ -970,6 +1193,7 @@ local function connect(st, h, cwd: string?)
 		loading = true,
 		err = nil,
 		skip = {},
+		incoming = {},
 		scratch = {},
 		pushing = false,
 		polling = false,
@@ -1313,10 +1537,35 @@ local function edit_model(e)
 	}
 end
 
+local function sq(s: string): string
+	return "'" .. string.gsub(s, "'", "'\\''") .. "'"
+end
+
+-- A shell line that logs in over ssh and lands in `cwd`.
+local function ssh_command(h, cwd: string): string?
+	if h.proto ~= "sftp" then
+		return nil
+	end
+	local dir
+	if cwd == "~" then
+		dir = "~"
+	elseif string.sub(cwd, 1, 2) == "~/" then
+		dir = "~/" .. sq(string.sub(cwd, 3))
+	else
+		dir = sq(cwd)
+	end
+	local remote = "cd " .. dir .. " && exec \"$SHELL\" -l"
+	local target = if h.user and h.user ~= "" then h.user .. "@" .. h.host else h.host
+	local known = "UserKnownHostsFile=~/.ssh/known_hosts \"" .. lftp.known_hosts .. "\""
+	return "ssh -t -o " .. sq(known) .. " -p " .. tostring(h.port or 22) .. " " .. sq(target) .. " " .. sq(remote)
+end
+
 local function model(st)
 	local m = {
+		pane = st.cx.pane,
 		screen = st.screen,
 		jobs = st.jobs,
+		xfers = tern.json.array({}),
 		msg = st.msg,
 		tone = st.tone,
 		hosts = tern.json.array({}),
@@ -1326,6 +1575,16 @@ local function model(st)
 		complete = st.complete,
 		ask = if st.ask then { rev = st.ask.rev, title = st.ask.title, message = st.ask.message, confirm = st.ask.confirm } else nil,
 	}
+	local ids = {}
+	for id in st.xfers do
+		table.insert(ids, id)
+	end
+	table.sort(ids, function(a, b)
+		return tonumber(a) < tonumber(b)
+	end)
+	for _, id in ids do
+		table.insert(m.xfers, { id = id, text = xfer_text(st.xfers[id]) })
+	end
 	for _, h in st.hosts do
 		table.insert(m.hosts, {
 			id = h.id,
@@ -1361,6 +1620,7 @@ local function model(st)
 		local mapped = local_root(c.h)
 		m.conn = {
 			id = c.h.id,
+			ssh = c.h.proto == "sftp",
 			name = c.h.name or c.h.host,
 			cwd = c.cwd,
 			root = rroot(c.h),
@@ -1513,6 +1773,19 @@ local function on_browse(st, act: string, value: string?)
 	end
 	if act == "hosts" then
 		disconnect(st)
+	elseif act == "stop" and value then
+		stop_xfer(st, value)
+	elseif act == "ssh" then
+		local cmd = ssh_command(c.h, c.cwd)
+		if cmd then
+			local enc = string.gsub(cmd, "[^%w%-%._~]", function(ch)
+				return string.format("%%%02X", string.byte(ch))
+			end)
+			st.cx:open("tern-ftp-pane:ssh?" .. enc)
+		end
+	elseif act == "copycwd" then
+		st.cx:copy(c.cwd)
+		status(st, "Copied " .. c.cwd, nil)
 	elseif act == "go" and value then
 		list(st, resolve(c.cwd, value))
 	elseif act == "complete" then
@@ -1532,6 +1805,8 @@ local function on_browse(st, act: string, value: string?)
 		pick_upload(st)
 	elseif act == "mkdir" and value then
 		make_dir(st, value)
+	elseif act == "mkfile" and value then
+		make_file(st, value)
 	elseif act == "rename" and value then
 		local from, to = string.match(value, "^([^\t]+)\t(.*)$")
 		if from then
@@ -1554,6 +1829,8 @@ local function on_browse(st, act: string, value: string?)
 			download(st, es, false)
 		elseif act == "upload" then
 			upload(st, es)
+		elseif act == "difflocal" then
+			compare_local(st, es[1])
 		elseif act == "openlocal" then
 			local e = es[1]
 			local remote = join(c.cwd, e.name)
@@ -1626,6 +1903,7 @@ tern.block.define("panel", {
 			log = {},
 			jobs = 0,
 			active = {},
+			xfers = {},
 			msg = nil,
 			tone = nil,
 			stopped = false,

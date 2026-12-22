@@ -320,8 +320,8 @@
 }
 
 .fp-addr {
-	flex: 1 1 160px;
-	min-width: 120px;
+	flex: 1 1 260px;
+	min-width: 200px;
 }
 
 /* ⌃Space completion, after Tern's own */
@@ -547,4 +547,87 @@
 
 .fp-prompt-bar {
 	justify-content: flex-end;
+}
+
+.fp-xfers {
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+}
+
+.fp-xfer {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	min-height: 18px;
+}
+
+.fp-xfer-text {
+	flex: 1;
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	color: var(--t2);
+}
+
+/* long paths: cut the middle, keep the folder you're in */
+.fp-addr-box {
+	position: relative;
+	display: flex;
+	flex: 1 1 auto;
+	min-width: 0;
+}
+
+.fp-addr-box .fld-in {
+	flex: 1 1 auto;
+	min-width: 0;
+}
+
+.fp-addr-view {
+	position: absolute;
+	inset: 0;
+	display: none;
+	align-items: center;
+	overflow: hidden;
+	white-space: nowrap;
+	pointer-events: none;
+}
+
+.fp-addr-head {
+	flex: 0 1000 auto;
+	min-width: 1ch;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
+.fp-addr-tail {
+	flex: 0 0 auto;
+	max-width: 100%;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
+.fp-addr:not(:focus-within) .fp-addr-view {
+	display: flex;
+}
+
+.fp-addr:not(:focus-within) .fld-in {
+	color: transparent;
+}
+
+.fp-filter {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	padding-left: 8px;
+}
+
+.fp-filter .fld-in {
+	flex: 1 1 auto;
+	min-width: 0;
+}
+
+.fp-filter-ico {
+	color: var(--t3);
 }

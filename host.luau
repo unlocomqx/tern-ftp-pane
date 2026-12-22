@@ -1,6 +1,4 @@
-local ui = tern.ui
 local lftp = require("./lib/lftp")
-local tf = require("./lib/textfield")
 
 local q, qp = lftp.q, lftp.qp
 
@@ -11,14 +9,14 @@ local SKIP_MS = 4000
 local DEFAULT_EXCLUDE = ".git/, .idea/, .vscode/, node_modules/, .DS_Store"
 
 local FIELDS = {
-	{ id = "name", label = "Name", hint = "Shown in the host list" },
+	{ id = "name", wide = true, label = "Name", hint = "Shown in the host list" },
 	{ id = "host", label = "Host", mono = true },
 	{ id = "port", label = "Port", hint = "Blank: 22 for SFTP, 21 for FTP and FTPS", mono = true },
 	{ id = "user", label = "Username", mono = true },
 	{ id = "password", label = "Password", secret = true },
-	{ id = "remote", label = "Remote folder", hint = "Blank: the login folder", mono = true },
-	{ id = "local", label = "Local folder", hint = "Mapped to the remote folder for sync and upload on save", mono = true },
-	{ id = "exclude", label = "Exclude", hint = "Comma-separated globs that sync and upload on save skip", mono = true },
+	{ id = "remote", wide = true, label = "Remote folder", hint = "Blank: the login folder", mono = true },
+	{ id = "local", wide = true, label = "Local folder", hint = "Mapped to the remote folder for sync and upload on save", mono = true },
+	{ id = "exclude", wide = true, label = "Exclude", hint = "Comma-separated globs that sync and upload on save skip", mono = true },
 }
 
 local pwcache: { [string]: string } = {}
@@ -338,7 +336,7 @@ local function list(st, dir: string)
 			c.entries = lftp.parse_list(r.out)
 			c.err = nil
 			c.sel = nil
-			status(st, string.format("%d items in %s", #c.entries, dir), nil)
+			status(st, string.format("%d %s in %s", #c.entries, if #c.entries == 1 then "item" else "items", dir), nil)
 			st.cx:save()
 		else
 			c.err = r.message
@@ -363,35 +361,54 @@ local function mark_downloaded(st, path: string)
 	st.conn.skip[path] = tern.now()
 end
 
-local function download(st, e, open_after: boolean)
+local function batch_label(verb: string, es): string
+	if #es == 1 then
+		return verb .. " " .. es[1].name
+	end
+	return verb .. " " .. #es .. " items"
+end
+
+local function download(st, es, open_after: boolean)
 	local c = st.conn
 	local h = c.h
-	local remote = join(c.cwd, e.name)
-	local dest = local_for(h, remote)
-	if not dest then
-		if e.kind == "dir" then
-			status(st, "Set a local folder for this host to download folders", "warning")
-			return
+	local cmds, files = {}, {}
+	for _, e in es do
+		local remote = join(c.cwd, e.name)
+		local dest = local_for(h, remote)
+		if not dest then
+			if e.kind == "dir" then
+				status(st, "Set a local folder for this host to download folders", "warning")
+				return
+			end
+			dest = scratch_for(h, remote)
 		end
-		dest = scratch_for(h, remote)
+		if e.kind == "dir" then
+			pcall(tern.fs.mkdir, dest)
+			table.insert(cmds, "mirror --verbose=1 " .. exclude_args(h) .. " " .. qp(remote) .. " " .. q(dest))
+		else
+			pcall(tern.fs.mkdir, dirname(dest))
+			table.insert(cmds, "get " .. qp(remote) .. " -o " .. q(dest))
+			table.insert(files, { dest, remote })
+		end
 	end
-	if e.kind == "dir" then
-		pcall(tern.fs.mkdir, dest)
-		job(st, "Downloading " .. e.name, { "mirror --verbose=1 " .. exclude_args(h) .. " " .. qp(remote) .. " " .. q(dest) }, XFER_TIMEOUT)
+	if #cmds == 0 then
 		return
 	end
-	pcall(tern.fs.mkdir, dirname(dest))
-	job(st, (if open_after then "Opening " else "Downloading ") .. e.name, { "get " .. qp(remote) .. " -o " .. q(dest) }, XFER_TIMEOUT, function(r)
-		if r.ok then
-			mark_downloaded(st, dest)
-			if under(dest, scratch_dir(h)) then
-				c.scratch[dest] = remote
+	open_after = open_after and #es == 1 and #files == 1
+	job(st, batch_label(if open_after then "Opening" else "Downloading", es), cmds, XFER_TIMEOUT, function(r)
+		if not r.ok then
+			return
+		end
+		for _, f in files do
+			mark_downloaded(st, f[1])
+			if under(f[1], scratch_dir(h)) then
+				c.scratch[f[1]] = f[2]
 			end
-			if open_after then
-				st.cx:open(dest)
-				if not h.auto then
-					status(st, "Opened " .. e.name .. ". Turn on Upload on save to send edits back", nil)
-				end
+		end
+		if open_after then
+			st.cx:open(files[1][1])
+			if not h.auto then
+				status(st, "Opened " .. es[1].name .. ". Turn on Upload on save to send edits back", nil)
 			end
 		end
 	end)
@@ -414,37 +431,49 @@ local function upload_cmds(h, pairs_: { { string } }): { string }
 	return cmds
 end
 
-local function upload(st, e)
+local function upload(st, es)
 	local c = st.conn
 	local h = c.h
-	local remote = join(c.cwd, e.name)
-	local src = local_for(h, remote)
-	if not src then
-		local s = scratch_for(h, remote)
-		if c.scratch[s] then
-			src = s
+	local pairs_, mirrors, missing = {}, {}, {}
+	for _, e in es do
+		local remote = join(c.cwd, e.name)
+		local src = local_for(h, remote)
+		if not src then
+			local s = scratch_for(h, remote)
+			if c.scratch[s] then
+				src = s
+			end
+		end
+		if not src or not tern.fs.exists(src) then
+			table.insert(missing, e.name)
+		elseif e.kind == "dir" then
+			table.insert(mirrors, "mirror -R --verbose=1 " .. exclude_args(h) .. " " .. q(src) .. " " .. qp(remote))
+		else
+			table.insert(pairs_, { src, remote })
 		end
 	end
-	if not src or not tern.fs.exists(src) then
-		status(st, "No local copy of " .. e.name .. (if local_root(h) then "" else ". Set a local folder for this host"), "warning")
+	if #missing > 0 then
+		local what = if #missing == 1 then missing[1] else #missing .. " items"
+		status(st, "No local copy of " .. what .. (if local_root(h) then "" else ". Set a local folder for this host"), "warning")
 		return
 	end
-	if e.kind == "dir" then
-		job(st, "Uploading " .. e.name, { "mirror -R --verbose=1 " .. exclude_args(h) .. " " .. q(src) .. " " .. qp(remote) }, XFER_TIMEOUT, function()
-			list(st, c.cwd)
-		end)
-	else
-		job(st, "Uploading " .. e.name, upload_cmds(h, { { src, remote } }), XFER_TIMEOUT, function()
-			list(st, c.cwd)
-		end)
+	local cmds = if #pairs_ > 0 then upload_cmds(h, pairs_) else {}
+	for _, m in mirrors do
+		table.insert(cmds, m)
 	end
+	job(st, batch_label("Uploading", es), cmds, XFER_TIMEOUT, function()
+		list(st, c.cwd)
+	end)
 end
 
-local function delete(st, e)
+local function delete(st, es)
 	local c = st.conn
-	local remote = join(c.cwd, e.name)
-	local cmd = if e.kind == "dir" then "rm -r " .. qp(remote) else "rm " .. qp(remote)
-	job(st, "Deleting " .. e.name, { cmd }, XFER_TIMEOUT, function()
+	local cmds = {}
+	for _, e in es do
+		local remote = join(c.cwd, e.name)
+		table.insert(cmds, if e.kind == "dir" then "rm -r " .. qp(remote) else "rm " .. qp(remote))
+	end
+	job(st, batch_label("Deleting", es), cmds, XFER_TIMEOUT, function()
 		list(st, c.cwd)
 	end)
 end
@@ -602,7 +631,6 @@ end
 local function disconnect(st)
 	st.conn = nil
 	st.screen = "hosts"
-	st.confirm = nil
 	status(st, nil)
 end
 
@@ -617,23 +645,40 @@ local function begin_edit(st, h)
 		end
 		vals[f.id] = if f.id == "password" then "" else (v or "")
 	end
-	local cur = {}
-	for k, v in vals do
-		cur[k] = #v
-	end
+	st.editRev = (st.editRev or 0) + 1
 	st.edit = {
+		rev = st.editRev,
 		id = h and h.id,
 		proto = (h and h.proto) or "sftp",
 		vals = vals,
-		cur = cur,
-		focus = "name",
+		picked = nil,
+		pickRev = 0,
 		pwTouched = false,
 		hasPw = h ~= nil,
 		test = nil,
 		testing = false,
 	}
 	st.screen = "edit"
-	st.cx:frame({ { "focus", "main.form.f_name.v" } })
+end
+
+-- Takes the form's values from the UI, which owns them while you type.
+local function apply_draft(st, draft)
+	local e = st.edit
+	if not e or type(draft) ~= "table" then
+		return
+	end
+	for _, f in FIELDS do
+		if f.id ~= "password" and draft[f.id] ~= nil then
+			e.vals[f.id] = draft[f.id]
+		end
+	end
+	if draft.proto == "sftp" or draft.proto == "ftp" or draft.proto == "ftps" then
+		e.proto = draft.proto
+	end
+	if draft.pwTouched == "1" then
+		e.pwTouched = true
+		e.vals.password = draft.password or ""
+	end
 end
 
 local function edited_host(st)
@@ -724,14 +769,8 @@ end
 
 local function set_val(e, f: string, v: string)
 	e.vals[f] = v
-	e.cur[f] = #v
-	e.focus = f
-end
-
-local function refocus(st)
-	if st.edit then
-		st.cx:frame({ { "focus", "main.form.f_" .. st.edit.focus .. ".v" } })
-	end
+	e.pickRev += 1
+	e.picked = { field = f, value = v, rev = e.pickRev }
 end
 
 local function pick_list(st, dir: string)
@@ -794,7 +833,6 @@ local function pick_done(st, choose: boolean)
 	if choose and p and st.edit then
 		set_val(st.edit, "remote", if p.cwd == "~" then "" else p.cwd)
 	end
-	refocus(st)
 end
 
 local CHOOSE_FOLDER = {
@@ -838,7 +876,6 @@ local function pick_local(st)
 					set_val(e, "local", short_local(path))
 				end
 			end
-			refocus(st)
 			st.cx:render()
 		end)
 	end)
@@ -891,280 +928,106 @@ local function activate(st, name: string)
 	if e.kind == "dir" or e.kind == "link" then
 		list(st, join(c.cwd, e.name))
 	else
-		download(st, e, true)
+		download(st, { e }, true)
 	end
 end
 
-local function ask(st, title: string, text: string, act: string, value: string)
-	st.confirm = { title = title, text = text, act = act, value = value }
-end
 
----------------------------------------------------------------- views
+---------------------------------------------------------------- model
 
-local function btn(text: string, act: string, props: { [string]: any }?)
-	local p = props or {}
-	p.actions = { click = act }
-	return ui.button(text, p)
-end
-
-local function keyed(node, key: string)
-	local p = node.p or {}
-	p.key = key
-	node.p = p
-	return node
-end
-
-local function spinner(text: string)
-	return ui.node("spinner", { style = "dots", label = { ui.span(text, "muted") } })
-end
-
-local function status_line(st)
-	if not st.msg then
-		return ui.text({ ui.span(" ", "muted") })
-	end
-	local s = if st.tone == "error" then "error" elseif st.tone == "warning" then "warning" elseif st.tone == "success" then "success" else "muted"
-	return ui.text({ ui.span(st.msg, s) })
-end
-
-local function hosts_view(st)
-	local rows = {}
-	for _, h in st.hosts do
-		table.insert(rows, {
-			id = h.id,
-			cells = {
-				name = { text = h.name or h.host, icon = "server" },
-				addr = { ui.span(addr(h), "mono") },
-				map = { ui.span(short_local(local_root(h)), "muted") },
-			},
-			menu = { "connect", "edit", "duplicate", "delete" },
-		})
-	end
-	return {
-		main = ui.col({
-			keyed(ui.row({
-				ui.text({ ui.span("FTP hosts", "title") }),
-				btn("Add host", "add", { variant = "primary", icon = "plus", size = "sm" }),
-			}), "head"),
-			ui.node("table", {
-				key = "hosts",
-				cols = {
-					{ id = "name", head = "Name", grow = 1, priority = 3 },
-					{ id = "addr", head = "Address", priority = 2, truncate = "middle" },
-					{ id = "map", head = "Local folder", priority = 1, truncate = "start" },
-				},
-				rows = rows,
-				selectable = true,
-				selected = st.hsel,
-				empty = "No hosts yet. Add one to start.",
-			}),
-			ui.text({ ui.span("Double-click or Enter to connect · e to edit · right-click for more", "muted") }),
-		}),
-		dock = ui.col({ status_line(st) }),
-	}
-end
-
-local function edit_view(st)
-	local e = st.edit
-	local fields = {}
+local function edit_model(e)
+	local vals = {}
 	for _, f in FIELDS do
-		local v = e.vals[f.id]
-		local hint = f.hint
-		local placeholder = nil
-		if f.id == "password" then
-			if e.hasPw and not e.pwTouched then
-				placeholder = "Saved in Keychain · type to replace"
-			end
-			hint = "Kept in the macOS Keychain. Blank with SFTP: use your SSH key"
+		if f.id ~= "password" then
+			vals[f.id] = e.vals[f.id] or ""
 		end
-		table.insert(fields, ui.node("field", { key = "f_" .. f.id, label = f.label, hint = hint }, {
-			ui.node("input", {
-				key = "v",
-				text = v,
-				cursor = tf.u16(string.sub(v, 1, e.cur[f.id])),
-				secret = f.secret or nil,
-				mono = f.mono or nil,
-				placeholder = placeholder,
-				buttons = if f.id == "remote"
-					then { { act = "pickremote", icon = "folder", text = "Browse", title = "Browse remote folders" } }
-					elseif f.id == "local" then { { act = "picklocal", icon = "folder", text = "Choose", title = "Choose a local folder", busy = e.pickingLocal or nil } }
-					else nil,
-			}),
-		}))
 	end
-	local protos = {}
-	for _, p in { { "sftp", "SFTP" }, { "ftp", "FTP" }, { "ftps", "FTPS" } } do
-		table.insert(protos, btn(p[2], "proto=" .. p[1], { on = e.proto == p[1], size = "sm" }))
-	end
-	local result = if e.testing
-		then spinner("Testing connection…")
-		elseif e.test then ui.text({ ui.span(e.test.text, e.test.tone) })
-		else ui.text({ ui.span(" ", "muted") })
 	return {
-		main = ui.col({
-			keyed(ui.text({ ui.span(if e.id then "Edit host" else "New host", "title") }), "title"),
-			keyed(ui.row(protos), "protos"),
-			ui.node("col", { key = "form" }, fields),
-			keyed(result, "result"),
-		}),
-		dock = ui.col({
-			ui.row({
-				btn("Save", "save", { variant = "primary", keys = { "enter" } }),
-				btn("Test connection", "test", { busy = e.testing or nil }),
-				btn("Cancel", "cancel", { variant = "quiet", keys = { "escape" } }),
-			}),
-		}),
+		rev = e.rev,
+		id = e.id,
+		isNew = e.id == nil,
+		proto = e.proto,
+		vals = vals,
+		hasPw = e.hasPw and not e.pwTouched,
+		test = e.test,
+		testing = e.testing == true,
+		pickingLocal = e.pickingLocal == true,
+		picked = e.picked,
 	}
 end
 
-local function pick_view(st)
-	local p = st.pick
-	local rows = {}
-	for _, e in p.dirs do
-		table.insert(rows, {
-			id = e.name,
-			cells = { name = { text = e.name, icon = if e.kind == "link" then "link" else "folder", tone = "accent" } },
+local function model(st)
+	local m = {
+		screen = st.screen,
+		jobs = st.jobs,
+		msg = st.msg,
+		tone = st.tone,
+		hosts = tern.json.array({}),
+		log = table.concat(st.log, "\n"),
+		fields = FIELDS,
+	}
+	for _, h in st.hosts do
+		table.insert(m.hosts, {
+			id = h.id,
+			name = h.name or h.host,
+			addr = addr(h),
+			map = short_local(local_root(h)),
 		})
 	end
-	local main = {
-		keyed(ui.text({ ui.span("Choose remote folder", "title") }), "title"),
-		keyed(ui.text({ ui.span(p.h.host, "strong"), ui.span("  "), ui.span(p.cwd, "code") }), "path"),
-		keyed(ui.row({
-			btn("Up", "up", { icon = "arrow-up", size = "sm", keys = { "backspace" } }),
-			btn("Login folder", "home", { size = "sm", variant = "quiet" }),
-			btn("/", "rootdir", { size = "sm", variant = "quiet" }),
-		}), "nav"),
-	}
-	if p.err then
-		table.insert(main, keyed(ui.card({ ui.span("Error", "error") }, { ui.text({ ui.span(p.err) }) }, { tone = "error" }), "err"))
-	end
-	if p.loading then
-		table.insert(main, keyed(spinner("Loading " .. p.cwd .. "…"), "spin"))
-	end
-	table.insert(main, ui.node("table", {
-		key = "dirs",
-		cols = { { id = "name", head = "Folder", grow = 1 } },
-		rows = rows,
-		selectable = true,
-		selected = p.sel,
-		empty = if p.loading then "" else "No subfolders",
-	}))
-	table.insert(main, ui.text({ ui.span("Double-click or Enter to open a folder", "muted") }))
-	return {
-		main = ui.col(main),
-		dock = ui.col({
-			ui.row({
-				btn("Use this folder", "choose", { variant = "primary", busy = p.loading or nil, disabled = (not p.loading and p.err ~= nil) and "This folder could not be opened" or nil }),
-				btn("Cancel", "cancel", { variant = "quiet", keys = { "escape" } }),
-			}),
-			ui.text({ ui.span(if p.cwd == "~" then "Saves as blank: the login folder" else "Saves as " .. p.cwd, "muted") }),
-		}),
-	}
-end
-
-local function crumbs(c)
-	return ui.text({ ui.span(c.h.name or c.h.host, "strong"), ui.span("  "), ui.span(c.cwd, "code") })
-end
-
-local function browse_view(st)
-	local c = st.conn
-	local h = c.h
-	local rows = {}
-	for _, e in c.entries do
-		local icon = if e.kind == "dir" then "folder" elseif e.kind == "link" then "link" else "file"
-		table.insert(rows, {
-			id = e.name,
-			cells = {
-				name = { text = e.name, icon = icon, tone = if e.kind == "dir" then "accent" else nil },
+	if st.screen == "edit" and st.edit then
+		m.edit = edit_model(st.edit)
+	elseif st.screen == "pick" and st.pick then
+		local p = st.pick
+		local dirs = tern.json.array({})
+		for _, d in p.dirs do
+			table.insert(dirs, { name = d.name, kind = d.kind })
+		end
+		m.pick = { host = p.h.host, cwd = p.cwd, dirs = dirs, loading = p.loading == true, err = p.err }
+	elseif st.screen == "browse" and st.conn then
+		local c = st.conn
+		local entries = tern.json.array({})
+		for _, e in c.entries do
+			table.insert(entries, {
+				name = e.name,
+				kind = e.kind,
 				size = if e.kind == "dir" then "" else human(e.size),
 				mtime = when(e.mtime),
-			},
-			menu = { "open", "download", "upload", "copy-path", "delete" },
-		})
-	end
-	local mapped = local_root(h)
-	local main = {
-		keyed(ui.row({
-			btn("", "hosts", { icon = "arrow-left", variant = "quiet", size = "sm", title = "Hosts" }),
-			crumbs(c),
-			if c.loading then spinner("Loading…") else ui.text({ ui.span("") }),
-		}), "head"),
-		keyed(ui.row({
-			btn("Up", "up", { icon = "arrow-up", size = "sm", keys = { "backspace" } }),
-			btn("Refresh", "refresh", { icon = "refresh", size = "sm", keys = { "r" } }),
-			btn("Root", "root", { size = "sm", variant = "quiet" }),
-		}), "nav"),
-	}
-	if c.err then
-		table.insert(main, keyed(ui.card({ ui.span("Error", "error") }, { ui.text({ ui.span(c.err) }) }, { tone = "error" }), "err"))
-	end
-	table.insert(main, ui.node("table", {
-		key = "files",
-		cols = {
-			{ id = "name", head = "Name", grow = 1, priority = 3 },
-			{ id = "size", head = "Size", align = "end", priority = 2, mono = true },
-			{ id = "mtime", head = "Modified", priority = 1, mono = true },
-		},
-		rows = rows,
-		selectable = true,
-		selected = c.sel,
-		empty = if c.loading then "" else "Empty folder",
-	}))
-	table.insert(main, ui.text({
-		ui.span("Double-click: open folder or edit file · ", "muted"),
-		ui.span("right-click: download, upload, delete", "muted"),
-	}))
-
-	local busy = st.jobs > 0
-	local dock = {
-		keyed(ui.row({
-			btn("Download all", "sync=down", { icon = "download", size = "sm", busy = st.active["Download all"] and true or nil, disabled = (not mapped) and "Set a local folder first" or nil }),
-			btn("Upload all", "sync=up", { icon = "upload", size = "sm", busy = st.active["Upload all"] and true or nil, disabled = (not mapped) and "Set a local folder first" or nil }),
-			btn("Compare", "compare", { size = "sm", busy = (st.active["Compare (remote → local)"] or st.active["Compare (local → remote)"]) and true or nil, disabled = (not mapped) and "Set a local folder first" or nil }),
-			btn("Upload on save", "auto", { size = "sm", on = h.auto == true }),
-		}), "sync"),
-		keyed(ui.text({
-			ui.span("Local: ", "muted"),
-			ui.span(short_local(mapped), "path"),
-			ui.span("  ⇄  ", "muted"),
-			ui.span(rroot(h), "code"),
-		}), "map"),
-		keyed(ui.row({
-			if busy then ui.node("spinner", { style = "dots" }) else ui.text({ ui.span("") }),
-			status_line(st),
-		}), "status"),
-	}
-	if #st.log > 0 then
-		local tail = {}
-		for i = math.max(1, #st.log - 120), #st.log do
-			table.insert(tail, st.log[i])
+			})
 		end
-		table.insert(dock, keyed(ui.card({ ui.span("Log", "muted") }, {
-			ui.code(table.concat(tail, "\n")),
-		}, { collapsible = true, collapsed = not st.showlog }), "log"))
+		local mapped = local_root(c.h)
+		m.conn = {
+			name = c.h.name or c.h.host,
+			cwd = c.cwd,
+			root = rroot(c.h),
+			mapped = if mapped then short_local(mapped) else nil,
+			auto = c.h.auto == true,
+			loading = c.loading == true,
+			err = c.err,
+			entries = entries,
+			busyDown = st.active["Download all"] ~= nil,
+			busyUp = st.active["Upload all"] ~= nil,
+			busyCompare = st.active["Compare (remote → local)"] ~= nil or st.active["Compare (local → remote)"] ~= nil,
+		}
 	end
-
-	local layer = nil
-	if st.confirm then
-		local cf = st.confirm
-		layer = ui.col({
-			keyed(ui.card({ ui.span(cf.title, "strong") }, {
-				ui.text({ ui.span(cf.text) }),
-				ui.row({
-					btn("Delete", "confirm", { variant = "danger" }),
-					btn("Cancel", "dismiss", { variant = "quiet", keys = { "escape" } }),
-				}),
-			}, { role = "ftp-pane.confirm" }), "confirm"),
-		})
-	end
-
-	return { main = ui.col(main), dock = ui.col(dock), layer = layer }
+	return m
 end
 
 ---------------------------------------------------------------- events
 
-local function host_action(st, act: string, id: string?)
-	local hosts = st.hosts
-	local h = if id then find_host(hosts, id) else nil
+-- The UI sends drafts as "key\tvalue" lines.
+local function decode_draft(text: string?)
+	local d = {}
+	for line in string.gmatch(text or "", "[^\n]+") do
+		local k, v = string.match(line, "^([^\t]*)\t(.*)$")
+		if k then
+			d[k] = v
+		end
+	end
+	return d
+end
+
+local function on_host(st, act: string, id: string?)
+	local h = if id then find_host(st.hosts, id) else nil
 	if act == "add" then
 		begin_edit(st, nil)
 	elseif act == "connect" and h then
@@ -1176,14 +1039,56 @@ local function host_action(st, act: string, id: string?)
 		st.edit.id = nil
 		st.edit.hasPw = false
 		st.edit.vals.name = (h.name or h.host) .. " copy"
-		st.edit.cur.name = #st.edit.vals.name
-	elseif act == "delete" and h then
-		st.confirm = { title = "Delete host " .. (h.name or h.host) .. "?", text = "Removes the host and its saved password.", act = "delhost", value = h.id }
+	elseif act == "delete" and id then
+		for hid in string.gmatch(id, "[^\n]+") do
+			remove_host(st, hid)
+		end
 	end
 end
 
-local function file_action(st, act: string, name: string?)
+local function on_edit(st, act: string, value: string?)
+	if act == "cancel" then
+		st.edit = nil
+		st.screen = "hosts"
+		return
+	end
+	apply_draft(st, decode_draft(value))
+	if act == "save" then
+		save_edit(st)
+	elseif act == "test" then
+		test_edit(st)
+	elseif act == "pickremote" then
+		pick_remote(st)
+	elseif act == "picklocal" then
+		pick_local(st)
+	end
+end
+
+local function on_pick(st, act: string, value: string?)
+	local p = st.pick
+	if not p then
+		return
+	end
+	if act == "open" and value then
+		pick_list(st, join(p.cwd, value))
+	elseif act == "up" then
+		pick_list(st, parent(p.cwd))
+	elseif act == "home" then
+		pick_list(st, "~")
+	elseif act == "rootdir" then
+		pick_list(st, "/")
+	elseif act == "choose" then
+		pick_done(st, true)
+	elseif act == "cancel" then
+		pick_done(st, false)
+	end
+end
+
+local function on_browse(st, act: string, value: string?)
 	local c = st.conn
+	if not c then
+		return
+	end
 	if act == "hosts" then
 		disconnect(st)
 	elseif act == "up" then
@@ -1193,275 +1098,76 @@ local function file_action(st, act: string, name: string?)
 	elseif act == "root" then
 		list(st, rroot(c.h))
 	elseif act == "sync" then
-		if name == "down" then
-			sync(st, "down", false)
-		else
-			sync(st, "up", false)
-		end
+		sync(st, if value == "down" then "down" else "up", false)
 	elseif act == "compare" then
 		sync(st, "down", true)
 		sync(st, "up", true)
 	elseif act == "auto" then
 		set_auto(st, not c.h.auto)
-	elseif name then
-		local e = entry(st, name)
-		if not e then
+	elseif value then
+		local es = {}
+		for name in string.gmatch(value, "[^\n]+") do
+			local e = entry(st, name)
+			if e then
+				table.insert(es, e)
+			end
+		end
+		if #es == 0 then
 			return
 		end
-		c.sel = name
 		if act == "open" then
-			activate(st, name)
+			activate(st, es[1].name)
 		elseif act == "download" then
-			download(st, e, false)
+			download(st, es, false)
 		elseif act == "upload" then
-			upload(st, e)
-		elseif act == "copy-path" then
-			st.cx:copy(join(c.cwd, e.name))
-			status(st, "Copied " .. join(c.cwd, e.name), nil)
+			upload(st, es)
+		elseif act == "copypath" then
+			local paths = {}
+			for _, e in es do
+				table.insert(paths, join(c.cwd, e.name))
+			end
+			st.cx:copy(table.concat(paths, "\n"))
+			status(st, if #paths == 1 then "Copied " .. paths[1] else "Copied " .. #paths .. " paths", nil)
 		elseif act == "delete" then
-			ask(st, "Delete " .. e.name .. "?", (if e.kind == "dir" then "Deletes the folder and everything in it on " else "Deletes the file on ") .. (c.h.name or c.h.host) .. ".", "delfile", e.name)
+			delete(st, es)
 		end
 	end
 end
 
-local function on_event(st, ev, cx)
-	if ev.ev == "focus" and st.screen == "edit" then
-		local f = string.match(ev.id or "", "%.f_([%w]+)%.v$")
-		if f then
-			st.edit.focus = f
-			cx:frame({ { "focus", ev.id } })
-		end
-		return
+local function on_event(st, ev)
+	local scope, act, value = ev.key, ev.ev, ev.value
+	if scope == "hosts" then
+		on_host(st, act, value)
+	elseif scope == "edit" and st.edit then
+		on_edit(st, act, value)
+	elseif scope == "pick" then
+		on_pick(st, act, value)
+	elseif scope == "browse" then
+		on_browse(st, act, value)
 	end
-	if st.confirm and ev.ev == "action" then
-		local cf = st.confirm
-		st.confirm = nil
-		if ev.act == "confirm" then
-			if cf.act == "delhost" then
-				remove_host(st, cf.value)
-			elseif cf.act == "delfile" then
-				local e = entry(st, cf.value)
-				if e then
-					delete(st, e)
-				end
-			end
-		end
-		return
-	end
-	if st.screen == "hosts" then
-		if ev.ev == "select" then
-			st.hsel = ev.item
-		elseif ev.ev == "activate" then
-			host_action(st, "connect", ev.item)
-		elseif ev.ev == "action" then
-			host_action(st, ev.act, ev.item)
-		end
-	elseif st.screen == "edit" then
-		if ev.ev == "action" then
-			if ev.act == "proto" then
-				st.edit.proto = ev.value
-			elseif ev.act == "save" then
-				save_edit(st)
-			elseif ev.act == "test" then
-				test_edit(st)
-			elseif ev.act == "pickremote" then
-				pick_remote(st)
-			elseif ev.act == "picklocal" then
-				pick_local(st)
-			elseif ev.act == "cancel" then
-				st.edit = nil
-				st.screen = "hosts"
-			end
-		end
-	elseif st.screen == "pick" and st.pick then
-		local p = st.pick
-		if ev.ev == "select" then
-			p.sel = ev.item
-		elseif ev.ev == "activate" then
-			pick_list(st, join(p.cwd, ev.item))
-		elseif ev.ev == "action" then
-			if ev.act == "up" then
-				pick_list(st, parent(p.cwd))
-			elseif ev.act == "home" then
-				pick_list(st, "~")
-			elseif ev.act == "rootdir" then
-				pick_list(st, "/")
-			elseif ev.act == "choose" then
-				pick_done(st, true)
-			elseif ev.act == "cancel" then
-				pick_done(st, false)
-			end
-		end
-	elseif st.screen == "browse" and st.conn then
-		if ev.ev == "select" then
-			st.conn.sel = ev.item
-		elseif ev.ev == "activate" then
-			st.conn.sel = ev.item
-			activate(st, ev.item)
-		elseif ev.ev == "toggle" and ev.id and string.find(ev.id, "log", 1, true) then
-			st.showlog = not ev.collapsed
-		elseif ev.ev == "action" then
-			file_action(st, ev.act, ev.item or ev.value)
-		end
-	end
-end
-
-local function move_sel(list_, current, delta: number, idf)
-	if #list_ == 0 then
-		return nil
-	end
-	local idx = 0
-	for i, x in list_ do
-		if idf(x) == current then
-			idx = i
-		end
-	end
-	idx = math.clamp(idx + delta, 1, #list_)
-	if idx == 0 then
-		idx = 1
-	end
-	return idf(list_[idx])
-end
-
-local function on_key(st, key, cx)
-	if st.confirm then
-		if key.name == "escape" then
-			st.confirm = nil
-			return true
-		elseif key.name == "enter" then
-			on_event(st, { ev = "action", act = "confirm" }, cx)
-			return true
-		end
-		return false
-	end
-	if st.screen == "pick" and st.pick then
-		local p = st.pick
-		local idf = function(e)
-			return e.name
-		end
-		if key.name == "down" or key.name == "j" then
-			p.sel = move_sel(p.dirs, p.sel, 1, idf)
-		elseif key.name == "up" or key.name == "k" then
-			p.sel = move_sel(p.dirs, p.sel, -1, idf)
-		elseif (key.name == "enter" or key.name == "right") and p.sel then
-			pick_list(st, join(p.cwd, p.sel))
-		elseif key.name == "backspace" or key.name == "left" then
-			pick_list(st, parent(p.cwd))
-		elseif key.name == "escape" then
-			pick_done(st, false)
-		else
-			return false
-		end
-		return true
-	end
-	if st.screen == "edit" then
-		local e = st.edit
-		if key.name == "escape" then
-			st.edit = nil
-			st.screen = "hosts"
-			return true
-		elseif key.name == "enter" then
-			save_edit(st)
-			return true
-		elseif key.name == "tab" or key.name == "down" or key.name == "up" then
-			local idx = 1
-			for i, f in FIELDS do
-				if f.id == e.focus then
-					idx = i
-				end
-			end
-			local back = key.shift or key.name == "up"
-			idx = ((idx - 1 + (if back then -1 else 1)) % #FIELDS) + 1
-			e.focus = FIELDS[idx].id
-			cx:frame({ { "focus", "main.form.f_" .. e.focus .. ".v" } })
-			return true
-		end
-		local f = e.focus
-		local v, c, used = tf.key(e.vals[f], e.cur[f], key)
-		if used then
-			e.vals[f], e.cur[f] = v, c
-			if f == "password" then
-				e.pwTouched = true
-			end
-			return true
-		end
-		return false
-	elseif st.screen == "hosts" then
-		local idf = function(h)
-			return h.id
-		end
-		if key.name == "down" or key.name == "j" then
-			st.hsel = move_sel(st.hosts, st.hsel, 1, idf)
-		elseif key.name == "up" or key.name == "k" then
-			st.hsel = move_sel(st.hosts, st.hsel, -1, idf)
-		elseif key.name == "enter" and st.hsel then
-			host_action(st, "connect", st.hsel)
-		elseif key.name == "e" and st.hsel then
-			host_action(st, "edit", st.hsel)
-		elseif key.name == "n" or key.name == "a" then
-			host_action(st, "add", nil)
-		else
-			return false
-		end
-		return true
-	elseif st.screen == "browse" and st.conn then
-		local c = st.conn
-		local idf = function(e)
-			return e.name
-		end
-		if key.name == "down" or key.name == "j" then
-			c.sel = move_sel(c.entries, c.sel, 1, idf)
-		elseif key.name == "up" or key.name == "k" then
-			c.sel = move_sel(c.entries, c.sel, -1, idf)
-		elseif key.name == "enter" and c.sel then
-			activate(st, c.sel)
-		elseif key.name == "backspace" or key.name == "left" then
-			list(st, parent(c.cwd))
-		elseif key.name == "right" and c.sel then
-			local e = entry(st, c.sel)
-			if e and e.kind ~= "file" then
-				activate(st, c.sel)
-			end
-		elseif key.name == "r" then
-			list(st, c.cwd)
-		elseif key.name == "escape" then
-			disconnect(st)
-		else
-			return false
-		end
-		return true
-	end
-	return false
 end
 
 ---------------------------------------------------------------- block
 
 tern.block.define("panel", {
-	font = "sans",
 	init = function(cx, _args, saved)
 		local st = {
 			cx = cx,
 			screen = "hosts",
 			hosts = load_hosts(),
-			hsel = nil,
 			edit = nil,
+			pick = nil,
 			conn = nil,
 			log = {},
-			showlog = false,
 			jobs = 0,
 			active = {},
 			msg = nil,
 			tone = nil,
-			confirm = nil,
 			stopped = false,
 		}
-		if #st.hosts > 0 then
-			st.hsel = st.hosts[1].id
-		end
 		if saved and saved.host then
 			local h = find_host(st.hosts, saved.host)
 			if h then
-				st.hsel = h.id
 				connect(st, h, saved.cwd)
 			end
 		end
@@ -1473,21 +1179,11 @@ tern.block.define("panel", {
 		end
 		return "FTP"
 	end,
-	view = function(st, _cx)
-		if st.screen == "pick" and st.pick then
-			return pick_view(st)
-		elseif st.screen == "edit" and st.edit then
-			return edit_view(st)
-		elseif st.screen == "browse" and st.conn then
-			return browse_view(st)
-		end
-		return hosts_view(st)
+	model = function(st, _cx)
+		return model(st)
 	end,
-	key = function(st, key, cx)
-		return on_key(st, key, cx)
-	end,
-	event = function(st, ev, cx)
-		on_event(st, ev, cx)
+	event = function(st, ev, _cx)
+		on_event(st, ev)
 	end,
 	unmount = function(st, _cx)
 		st.stopped = true

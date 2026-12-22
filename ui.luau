@@ -1,0 +1,797 @@
+-- The panel, drawn in the window with Tern's kit. Text fields are real fields:
+-- Tern handles typing, selection and shortcuts; this file only reads values.
+local kit = tern.kit
+local view = kit.view()
+
+local M = nil
+local drafts = {}
+local draftRev = nil
+local pickRev = 0
+local function newSel()
+	return { set = {}, cursor = nil, anchor = nil }
+end
+local sel = { hosts = newSel(), browse = newSel(), pick = nil }
+local showLog = false
+local lastScreen = nil
+local focusKey = nil
+local paneKey = nil
+local pendingConfirm = nil
+local lastEditRev = nil
+local lastCwd = nil
+local draw
+
+local function send(u, scope: string, act: string, value: string?)
+	u.send(scope, act, value or "")
+end
+
+local function encodeDraft(): string
+	local lines = {}
+	for k, v in drafts do
+		local clean = string.gsub(tostring(v), "[\r\n]", " ")
+		table.insert(lines, k .. "\t" .. clean)
+	end
+	return table.concat(lines, "\n")
+end
+
+local function syncDrafts()
+	local e = M.edit
+	if not e then
+		return
+	end
+	if e.rev ~= draftRev then
+		draftRev = e.rev
+		pickRev = 0
+		drafts = { proto = e.proto, pwTouched = "0", password = "" }
+		for k, v in e.vals do
+			drafts[k] = v
+		end
+	end
+	if e.picked and e.picked.rev ~= pickRev then
+		pickRev = e.picked.rev
+		drafts[e.picked.field] = e.picked.value
+	end
+end
+
+---------------------------------------------------------------- pieces
+
+local function spinner(parent, key: string)
+	return kit.el(parent, key, "span", { class = "fp-spin", role = "progressbar", ["aria-label"] = "Working" })
+end
+
+-- A button that shows a spinner in place of its icon while `busy`.
+local function button(parent, key: string, caption: string?, icon: string?, opts)
+	opts = opts or {}
+	local cls = "btn sm"
+	if opts.variant then
+		cls ..= " " .. opts.variant
+	end
+	if opts.disabled or opts.busy then
+		cls ..= " dis"
+	end
+	local props = {
+		class = cls,
+		title = opts.title,
+		disabled = (opts.disabled or opts.busy) and true or nil,
+		["aria-disabled"] = (opts.disabled or opts.busy) and "true" or nil,
+		["aria-busy"] = opts.busy and "true" or nil,
+		["aria-pressed"] = if opts.pressed ~= nil then (if opts.pressed then "true" else "false") else nil,
+		on = opts.click and { click = opts.click } or nil,
+	}
+	if opts.busy then
+		local b = kit.el(parent, key, "button", props)
+		spinner(b, "s")
+		if caption then
+			kit.el(b, "l", "span", { class = "lbl", text = caption })
+		end
+		return b
+	end
+	return kit.button(parent, key, props, icon, caption)
+end
+
+local function statusLine(parent)
+	local row = kit.el(parent, "status", "div", { class = "fp-status" })
+	if M.jobs > 0 then
+		spinner(row, "spin")
+	end
+	kit.el(row, "msg", "span", { class = "fp-msg " .. (M.tone or "muted"), text = M.msg or "" })
+end
+
+local function head(parent, title: string, sub: string?)
+	local h = kit.el(parent, "head", "header", { class = "fp-head" })
+	kit.el(h, "t", "h2", { class = "fp-title", text = title })
+	if sub then
+		kit.el(h, "s", "span", { class = "fp-sub mono", text = sub })
+	end
+	return h
+end
+
+local function iconCell(icon: string)
+	return function(cell, row, col, val)
+		if col.id == "name" then
+			kit.glyph(cell, "i", row.icon or icon, "ico fp-ico")
+		end
+		kit.el(cell, "t", "span", { text = tostring(val or "") })
+	end
+end
+
+---------------------------------------------------------------- selection
+-- Like Tern's Files pane: click selects one, ⌘-click toggles, ⇧-click and
+-- ⇧↑/↓ extend from the anchor, ⌘A selects all, Esc clears.
+
+local function indexOf(rows, id): number?
+	for i, r in rows do
+		if r.id == id then
+			return i
+		end
+	end
+	return nil
+end
+
+local function selPrune(s, rows)
+	local keep = {}
+	for _, r in rows do
+		if s.set[r.id] then
+			keep[r.id] = true
+		end
+	end
+	s.set = keep
+	if s.cursor and not indexOf(rows, s.cursor) then
+		s.cursor, s.anchor = nil, nil
+	end
+end
+
+local function selIds(s, rows): { string }
+	local out = {}
+	for _, r in rows do
+		if s.set[r.id] then
+			table.insert(out, r.id)
+		end
+	end
+	return out
+end
+
+local function selRange(s, rows, a: number, b: number)
+	s.set = {}
+	for i = math.min(a, b), math.max(a, b) do
+		s.set[rows[i].id] = true
+	end
+end
+
+local function selTo(s, rows, id, extend: boolean)
+	if extend then
+		local a = indexOf(rows, s.anchor or s.cursor or id) or 1
+		selRange(s, rows, a, indexOf(rows, id) or a)
+	else
+		s.set = { [id] = true }
+		s.anchor = id
+	end
+	s.cursor = id
+end
+
+local function selClick(s, rows, id, ev)
+	if ev and ev.shift then
+		selTo(s, rows, id, true)
+	elseif ev and ev.primary then
+		s.set[id] = if s.set[id] then nil else true
+		s.cursor, s.anchor = id, id
+	else
+		selTo(s, rows, id, false)
+	end
+end
+
+local SEL_KEYS = table.freeze({
+	up = "sel.prev",
+	down = "sel.next",
+	home = "sel.first",
+	["end"] = "sel.last",
+	["shift+up"] = "sel.prev+",
+	["shift+down"] = "sel.next+",
+	["shift+home"] = "sel.first+",
+	["shift+end"] = "sel.last+",
+	["cmd+a"] = "sel.all",
+	enter = "sel.open",
+})
+
+-- A table with a multi-row selection `s`. `opts`: columns, rows, empty, cell,
+-- keys (extra chords), onKey(u, action, ids), onActivate(u, id),
+-- onChange(u), onMenu(u, ids, ev, cellKey), onMenuPick(u, ids, choice).
+local function selTable(parent, key: string, class: string, s, opts)
+	local rows = opts.rows
+	selPrune(s, rows)
+	local keys = table.clone(SEL_KEYS)
+	for k, v in opts.keys or {} do
+		keys[k] = v
+	end
+	local body
+	local box = kit.el(parent, key, "div", {
+		class = "sf-table selectable " .. class,
+		tabindex = "0",
+		keys = keys,
+		on = { shortcut = function(u, ev)
+			local act = ev.value
+			if string.sub(act, 1, 4) ~= "sel." then
+				if opts.onKey then
+					opts.onKey(u, act, selIds(s, rows))
+				end
+				return
+			end
+			local n = #rows
+			if n == 0 then
+				return
+			end
+			if act == "sel.all" then
+				s.set = {}
+				for _, r in rows do
+					s.set[r.id] = true
+				end
+				s.anchor = s.anchor or rows[1].id
+				s.cursor = s.cursor or rows[1].id
+				opts.onChange(u)
+				return
+			end
+			if act == "sel.open" then
+				if s.cursor and opts.onActivate then
+					opts.onActivate(u, s.cursor)
+				end
+				return
+			end
+			local extend = string.sub(act, -1) == "+"
+			local base = if extend then string.sub(act, 1, -2) else act
+			local at = indexOf(rows, s.cursor)
+			local i
+			if base == "sel.first" then
+				i = 1
+			elseif base == "sel.last" then
+				i = n
+			elseif base == "sel.next" then
+				i = if at then math.min(at + 1, n) else 1
+			else
+				i = if at then math.max(at - 1, 1) else n
+			end
+			selTo(s, rows, rows[i].id, extend)
+			u.scroll_into_view(kit.key(body, rows[i].id), "nearest")
+			opts.onChange(u)
+		end },
+	})
+	local tbl = kit.el(box, "tbl", "div", { class = "sf-tbl", role = "table", ["aria-multiselectable"] = "true" })
+	local headRow = kit.el(tbl, "head", "div", { class = "sf-tbl-row head", role = "row" })
+	for _, col in opts.columns do
+		kit.el(headRow, col.id, "div", {
+			class = "sf-tbl-h" .. (if col.align == "end" then " ta-end" else ""),
+			role = "columnheader",
+			text = col.head,
+		})
+	end
+	body = kit.el(tbl, "body", "div", { class = "sf-tbl-body", role = "rowgroup" })
+	if #rows == 0 then
+		if opts.empty and opts.empty ~= "" then
+			kit.el(body, "empty", "div", { class = "sf-tbl-empty", text = opts.empty })
+		end
+		return box
+	end
+	for ri, row in rows do
+		local rid = row.id
+		local on = s.set[rid] == true
+		local cls = "sf-tbl-row"
+		if on then
+			cls ..= " sel"
+		end
+		if rid == s.cursor then
+			cls ..= " cur"
+		end
+		if ri == #rows then
+			cls ..= " last"
+		end
+		local r = kit.el(body, rid, "div", {
+			class = cls,
+			role = "row",
+			["aria-selected"] = if on then "true" else "false",
+			on = {
+				click = function(u, ev)
+					selClick(s, rows, rid, ev)
+					opts.onChange(u)
+				end,
+				dblclick = function(u)
+					if opts.onActivate then
+						opts.onActivate(u, rid)
+					end
+				end,
+				contextmenu = function(u, ev)
+					if not s.set[rid] then
+						selTo(s, rows, rid, false)
+						opts.onChange(u)
+					end
+					if opts.onMenu then
+						opts.onMenu(u, selIds(s, rows), ev, kit.key(body, rid))
+					end
+				end,
+				menu = function(u, ev)
+					if opts.onMenuPick and ev.value and ev.value ~= "" then
+						opts.onMenuPick(u, selIds(s, rows), ev.value)
+					end
+				end,
+			},
+		})
+		for _, col in opts.columns do
+			local cCls = "sf-tbl-c" .. (if col.align == "end" then " ta-end" else "") .. (if col.mono then " mono" else "")
+			local cell = kit.el(r, col.id, "div", { class = cCls, role = "cell" })
+			local val = row.cells[col.id]
+			if col.id == "name" then
+				kit.glyph(cell, "i", row.icon, "ico fp-ico")
+			end
+			kit.el(cell, "t", "span", { text = tostring(val or "") })
+		end
+	end
+	return box
+end
+
+local function plural(n: number, one: string, many: string): string
+	return n .. " " .. (if n == 1 then one else many)
+end
+
+---------------------------------------------------------------- screens
+
+local HOST_MENU = {
+	{ id = "connect", label = "Connect", icon = "plug" },
+	{ id = "edit", label = "Edit", icon = "pen" },
+	{ id = "duplicate", label = "Duplicate", icon = "copy" },
+	{ id = "delete", label = "Delete", icon = "trash", danger = true },
+}
+
+local function confirmDelete(u, title: string, scope: string, act: string, ids: { string })
+	pendingConfirm = { scope = scope, act = act, id = table.concat(ids, "\n") }
+	u.confirm(paneKey, { title = title, confirm = "Delete", destructive = true })
+end
+
+local function hostName(id: string): string
+	for _, h in M.hosts do
+		if h.id == id then
+			return h.name
+		end
+	end
+	return id
+end
+
+local function hostAction(u, ids: { string }, act: string)
+	if #ids == 0 then
+		return
+	end
+	if act == "delete" then
+		local title = if #ids == 1
+			then "Delete host " .. hostName(ids[1]) .. "? Its saved password is removed too."
+			else "Delete " .. #ids .. " hosts? Their saved passwords are removed too."
+		confirmDelete(u, title, "hosts", "delete", ids)
+	elseif #ids == 1 then
+		send(u, "hosts", act, ids[1])
+	end
+end
+
+local function drawHosts(root)
+	local top = head(root, "FTP hosts")
+	button(top, "add", "Add host", "plus", { variant = "accent", click = function(u)
+		send(u, "hosts", "add")
+	end })
+	local rows = {}
+	for _, h in M.hosts do
+		table.insert(rows, { id = h.id, icon = "server", cells = { name = h.name, addr = h.addr, map = h.map } })
+	end
+	local s = sel.hosts
+	local function redraw(u)
+		view.render(u, "", nil, draw)
+	end
+	local tbl = selTable(root, "hosts", "fp-table", s, {
+		rows = rows,
+		columns = {
+			{ id = "name", head = "Name" },
+			{ id = "addr", head = "Address", mono = true },
+			{ id = "map", head = "Local folder", mono = true },
+		},
+		empty = "No hosts yet. Add one to start.",
+		keys = { escape = "clear", ["cmd+backspace"] = "delete", ["cmd+delete"] = "delete" },
+		onChange = redraw,
+		onKey = function(u, act, ids)
+			if act == "clear" then
+				s.set = {}
+				redraw(u)
+			else
+				hostAction(u, ids, act)
+			end
+		end,
+		onActivate = function(u, id)
+			send(u, "hosts", "connect", id)
+		end,
+		onMenu = function(u, ids, ev, at)
+			local menu = HOST_MENU
+			if #ids > 1 then
+				menu = { { id = "delete", label = "Delete " .. #ids .. " hosts", icon = "trash", danger = true } }
+			end
+			u.menu(at, menu, { x = ev.clientX, y = ev.clientY })
+		end,
+		onMenuPick = function(u, ids, act)
+			hostAction(u, ids, act)
+		end,
+	})
+	focusKey = tbl.key
+	local ids = selIds(s, rows)
+	local one = #ids == 1
+	local bar = kit.el(root, "bar", "div", { class = "fp-bar fp-acts" })
+	button(bar, "connect", "Connect", "plug", { disabled = not one, click = function(u)
+		hostAction(u, ids, "connect")
+	end })
+	button(bar, "edit", "Edit", "pen", { disabled = not one, click = function(u)
+		hostAction(u, ids, "edit")
+	end })
+	button(bar, "dup", "Duplicate", "copy", { variant = "quiet", disabled = not one, click = function(u)
+		hostAction(u, ids, "duplicate")
+	end })
+	button(bar, "del", "Delete", "trash", { variant = "quiet", disabled = #ids == 0, click = function(u)
+		hostAction(u, ids, "delete")
+	end })
+	if #ids > 1 then
+		kit.el(bar, "count", "span", { class = "fp-count", text = plural(#ids, "host", "hosts") .. " selected" })
+	end
+	kit.el(root, "hint", "p", { class = "fp-hint", text = "Double-click or Return to connect · ⌘/⇧-click or ⌘A to select more · right-click for more" })
+	statusLine(root)
+end
+
+local function drawEdit(root)
+	local e = M.edit
+	head(root, if e.isNew then "New host" else "Edit host")
+	local protos = kit.el(root, "proto", "div", { class = "fp-bar fp-proto", role = "radiogroup", ["aria-label"] = "Protocol" })
+	for _, p in { { "sftp", "SFTP" }, { "ftp", "FTP" }, { "ftps", "FTPS" } } do
+		local id = p[1]
+		local on = drafts.proto == id
+		kit.button(protos, id, {
+			class = if on then "btn sm on" else "btn sm quiet",
+			role = "radio",
+			["aria-checked"] = if on then "true" else "false",
+			on = { click = function(u)
+				drafts.proto = id
+				view.render(u, "", nil, draw)
+			end },
+		}, nil, p[2])
+	end
+	local form = kit.el(root, "form", "div", { class = "fp-form" })
+	local first = nil
+	for _, f in M.fields do
+		local row = kit.el(form, f.id, "label", { class = if f.wide then "fp-field wide" else "fp-field" })
+		kit.el(row, "l", "span", { class = "fp-label", text = f.label })
+		local well = kit.el(row, "w", "div", { class = if f.mono then "fld mono" else "fld" })
+		local placeholder = nil
+		local hint = f.hint
+		if f.id == "password" then
+			placeholder = if e.hasPw then "Saved in Keychain · type to replace" else nil
+			hint = "Kept in the macOS Keychain. Blank with SFTP: use your SSH keys"
+		end
+		local fid = f.id
+		local input = kit.field(well, "in", {
+			class = "fld-in",
+			type = if f.secret then "password" else "text",
+			value = drafts[fid] or "",
+			placeholder = placeholder,
+			spellcheck = "false",
+			keys = { escape = "cancel" },
+			on = {
+				input = function(_u, ev)
+					drafts[fid] = ev.value
+					if fid == "password" then
+						drafts.pwTouched = "1"
+					end
+				end,
+				submit = function(u, ev)
+					drafts[fid] = ev.value
+					send(u, "edit", "save", encodeDraft())
+				end,
+				shortcut = function(u)
+					send(u, "edit", "cancel")
+				end,
+			},
+		})
+		first = first or input.key
+		if fid == "remote" then
+			button(well, "pick", "Browse", "folder", { variant = "quiet", title = "Browse remote folders", click = function(u)
+				send(u, "edit", "pickremote", encodeDraft())
+			end })
+		elseif fid == "local" then
+			button(well, "pick", "Choose", "folder", { variant = "quiet", busy = e.pickingLocal, title = "Choose a local folder", click = function(u)
+				send(u, "edit", "picklocal", encodeDraft())
+			end })
+		end
+		if hint then
+			kit.el(row, "h", "span", { class = "fp-help", text = hint })
+		end
+	end
+	focusKey = first
+	local result = kit.el(root, "result", "div", { class = "fp-status" })
+	if e.testing then
+		spinner(result, "spin")
+		kit.el(result, "t", "span", { class = "fp-msg muted", text = "Testing connection…" })
+	elseif e.test then
+		kit.el(result, "t", "span", { class = "fp-msg " .. e.test.tone, text = e.test.text })
+	end
+	local bar = kit.el(root, "bar", "div", { class = "fp-bar fp-acts" })
+	button(bar, "save", "Save", "check", { variant = "accent", click = function(u)
+		send(u, "edit", "save", encodeDraft())
+	end })
+	button(bar, "test", "Test connection", "plug", { busy = e.testing, click = function(u)
+		send(u, "edit", "test", encodeDraft())
+	end })
+	button(bar, "cancel", "Cancel", nil, { variant = "quiet", click = function(u)
+		send(u, "edit", "cancel")
+	end })
+end
+
+local function drawPick(root)
+	local p = M.pick
+	local top = head(root, "Choose remote folder", p.host .. "  " .. p.cwd)
+	if p.loading then
+		spinner(top, "spin")
+	end
+	local nav = kit.el(root, "nav", "div", { class = "fp-bar fp-nav" })
+	button(nav, "up", "Up", "arrow-up", { click = function(u)
+		send(u, "pick", "up")
+	end })
+	button(nav, "home", "Login folder", "user", { variant = "quiet", click = function(u)
+		send(u, "pick", "home")
+	end })
+	button(nav, "root", "/", nil, { variant = "quiet", click = function(u)
+		send(u, "pick", "rootdir")
+	end })
+	if p.err then
+		kit.el(root, "err", "div", { class = "fp-err", text = p.err })
+	end
+	local rows = {}
+	for _, d in p.dirs do
+		table.insert(rows, { id = d.name, icon = if d.kind == "link" then "link" else "folder", cells = { name = d.name } })
+	end
+	local tbl = kit.table(root, "dirs", {
+		class = "sf-table fp-table",
+		keys = { backspace = "up", escape = "cancel" },
+		on = { shortcut = function(u, ev)
+			send(u, "pick", ev.value)
+		end },
+	}, { { id = "name", head = "Folder" } }, rows, {
+		selected = sel.pick,
+		empty = if p.loading then "" else "No subfolders",
+		onSelect = function(u, id)
+			sel.pick = id
+			view.render(u, "", nil, draw)
+		end,
+		onActivate = function(u, id)
+			sel.pick = nil
+			send(u, "pick", "open", id)
+		end,
+		cell = iconCell("folder"),
+	})
+	focusKey = tbl.key
+	local bar = kit.el(root, "bar", "div", { class = "fp-bar fp-acts" })
+	button(bar, "choose", "Use this folder", "check", { variant = "accent", busy = p.loading, disabled = p.err ~= nil, click = function(u)
+		send(u, "pick", "choose")
+	end })
+	button(bar, "cancel", "Cancel", nil, { variant = "quiet", click = function(u)
+		send(u, "pick", "cancel")
+	end })
+	kit.el(root, "hint", "p", { class = "fp-hint", text = if p.cwd == "~" then "Saves as blank: the login folder" else "Saves as " .. p.cwd })
+end
+
+local FILE_MENU = {
+	{ id = "open", label = "Open", icon = "arrow-right" },
+	{ id = "download", label = "Download", icon = "download" },
+	{ id = "upload", label = "Upload", icon = "push" },
+	{ id = "copypath", label = "Copy path", icon = "copy" },
+	{ id = "delete", label = "Delete", icon = "trash", danger = true },
+}
+
+local function fileAction(u, names: { string }, act: string)
+	if #names == 0 then
+		return
+	end
+	if act == "delete" then
+		local what = if #names == 1 then names[1] else #names .. " items"
+		confirmDelete(u, "Delete " .. what .. " on the server?", "browse", "delete", names)
+	elseif act == "open" then
+		if #names == 1 then
+			send(u, "browse", "open", names[1])
+		end
+	else
+		send(u, "browse", act, table.concat(names, "\n"))
+	end
+end
+
+local function drawBrowse(root)
+	local c = M.conn
+	local top = head(root, c.name, c.cwd)
+	if c.loading then
+		spinner(top, "spin")
+	end
+	local nav = kit.el(root, "nav", "div", { class = "fp-bar fp-nav" })
+	button(nav, "hosts", "Hosts", "arrow-left", { variant = "quiet", click = function(u)
+		send(u, "browse", "hosts")
+	end })
+	button(nav, "up", "Up", "arrow-up", { click = function(u)
+		send(u, "browse", "up")
+	end })
+	button(nav, "refresh", "Refresh", "repeat", { busy = c.loading, click = function(u)
+		send(u, "browse", "refresh")
+	end })
+	button(nav, "root", "Root", "folder", { variant = "quiet", click = function(u)
+		send(u, "browse", "root")
+	end })
+	if c.err then
+		kit.el(root, "err", "div", { class = "fp-err", text = c.err })
+	end
+	local rows = {}
+	for _, e in c.entries do
+		table.insert(rows, {
+			id = e.name,
+			icon = if e.kind == "dir" then "folder" elseif e.kind == "link" then "link" else "file",
+			cells = { name = e.name, size = e.size, mtime = e.mtime },
+		})
+	end
+	local s = sel.browse
+	local function redraw(u)
+		view.render(u, "", nil, draw)
+	end
+	local tbl = selTable(root, "files", "fp-table fp-files", s, {
+		rows = rows,
+		columns = {
+			{ id = "name", head = "Name" },
+			{ id = "size", head = "Size", align = "end", mono = true },
+			{ id = "mtime", head = "Modified", mono = true },
+		},
+		empty = if c.loading then "" else "Empty folder",
+		keys = { backspace = "up", r = "refresh", escape = "escape", ["cmd+backspace"] = "delete", ["cmd+delete"] = "delete" },
+		onChange = redraw,
+		onKey = function(u, act, names)
+			if act == "escape" then
+				if #names > 0 then
+					s.set = {}
+					redraw(u)
+				else
+					send(u, "browse", "hosts")
+				end
+			elseif act == "delete" then
+				fileAction(u, names, "delete")
+			else
+				send(u, "browse", act)
+			end
+		end,
+		onActivate = function(u, id)
+			send(u, "browse", "open", id)
+		end,
+		onMenu = function(u, names, ev, at)
+			local menu = FILE_MENU
+			if #names > 1 then
+				menu = {}
+				for _, m in FILE_MENU do
+					if m.id ~= "open" then
+						table.insert(menu, m)
+					end
+				end
+			end
+			u.menu(at, menu, { x = ev.clientX, y = ev.clientY })
+		end,
+		onMenuPick = function(u, names, act)
+			fileAction(u, names, act)
+		end,
+	})
+	focusKey = tbl.key
+
+	local names = selIds(s, rows)
+	local none = #names == 0
+	local acts = kit.el(root, "acts", "div", { class = "fp-bar fp-acts" })
+	button(acts, "open", "Open", "arrow-right", { disabled = #names ~= 1, click = function(u)
+		fileAction(u, names, "open")
+	end })
+	button(acts, "download", "Download", "download", { disabled = none, click = function(u)
+		fileAction(u, names, "download")
+	end })
+	button(acts, "upload", "Upload", "push", { disabled = none, click = function(u)
+		fileAction(u, names, "upload")
+	end })
+	button(acts, "delete", "Delete", "trash", { variant = "quiet", disabled = none, click = function(u)
+		fileAction(u, names, "delete")
+	end })
+	if #names > 1 then
+		kit.el(acts, "count", "span", { class = "fp-count", text = plural(#names, "item", "items") .. " selected" })
+	end
+
+	local dock = kit.el(root, "dock", "footer", { class = "fp-dock" })
+	local map = kit.el(dock, "map", "div", { class = "fp-map mono" })
+	kit.el(map, "l", "span", { text = c.mapped or "No local folder" })
+	kit.el(map, "a", "span", { class = "muted", text = "  ⇄  " })
+	kit.el(map, "r", "span", { text = c.root })
+	local need = if c.mapped then nil else "Set a local folder for this host first"
+	local sync = kit.el(dock, "sync", "div", { class = "fp-bar fp-sync" })
+	button(sync, "down", "Download all", "download", { busy = c.busyDown, disabled = need ~= nil, title = need, click = function(u)
+		send(u, "browse", "sync", "down")
+	end })
+	button(sync, "up", "Upload all", "push", { busy = c.busyUp, disabled = need ~= nil, title = need, click = function(u)
+		send(u, "browse", "sync", "up")
+	end })
+	button(sync, "compare", "Compare", "diff", { busy = c.busyCompare, disabled = need ~= nil, title = need, click = function(u)
+		send(u, "browse", "compare")
+		showLog = true
+	end })
+	button(sync, "auto", "Upload on save", if c.auto then "check" else nil, {
+		variant = if c.auto then "on" else nil,
+		pressed = c.auto,
+		click = function(u)
+			send(u, "browse", "auto")
+		end,
+	})
+	statusLine(dock)
+	if M.log ~= "" then
+		button(dock, "logbtn", if showLog then "Hide log" else "Show log", nil, { variant = "quiet", click = function(u)
+			showLog = not showLog
+			view.render(u, "", nil, draw)
+		end })
+		if showLog then
+			kit.el(dock, "log", "pre", { class = "fp-log mono", text = M.log, follow = true })
+		end
+	end
+end
+
+draw = function(root)
+	focusKey = nil
+	local pane = kit.el(root, "pane", "section", {
+		class = "fp",
+		on = { confirm = function(u, ev)
+			local pc = pendingConfirm
+			pendingConfirm = nil
+			if pc and ev.value == "confirm" then
+				send(u, pc.scope, pc.act, pc.id)
+			end
+		end },
+	})
+	paneKey = pane.key
+	local screen = M.screen
+	if screen == "edit" and M.edit then
+		drawEdit(pane)
+	elseif screen == "pick" and M.pick then
+		drawPick(pane)
+	elseif screen == "browse" and M.conn then
+		drawBrowse(pane)
+	else
+		drawHosts(pane)
+	end
+end
+
+local function render(u)
+	syncDrafts()
+	local screen = M.screen
+	local cwd = if M.conn then M.conn.cwd else nil
+	if screen == "browse" and (screen ~= lastScreen or cwd ~= lastCwd) then
+		sel.browse = newSel()
+	end
+	lastCwd = cwd
+	if screen ~= lastScreen then
+		if screen == "pick" then
+			sel.pick = nil
+		end
+	end
+	view.render(u, "", nil, draw)
+	local editRev = if M.edit then M.edit.rev else nil
+	if (screen ~= lastScreen or editRev ~= lastEditRev) and focusKey then
+		u.focus(focusKey)
+	end
+	lastScreen = screen
+	lastEditRev = editRev
+end
+
+return {
+	mount = function(u, model)
+		M = model
+		render(u)
+	end,
+	update = function(u, model)
+		M = model
+		render(u)
+	end,
+	event = function(u, ev)
+		view.event(u, ev)
+	end,
+	unmount = function()
+		view.reset()
+	end,
+}

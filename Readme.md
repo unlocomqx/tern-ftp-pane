@@ -9,16 +9,15 @@ A side panel for SFTP, FTP and FTPS, a bit like WebStorm's Remote Host / Deploym
 - Map a remote folder to a local folder: Download all, Upload all, Compare (dry run both ways)
 - Upload on save: watches the mapped local folder (and files opened from the panel) and uploads changes
 
-## Needs
-
-- macOS (Keychain via `/usr/bin/security`)
-- `lftp`: `brew install lftp`
-
 ## Install
 
 ```sh
-tern plugin link ~/code/github/tern-ftp-pane
+curl -fsSL https://raw.githubusercontent.com/unlocomqx/tern-ftp-pane/main/install.sh | sh
 ```
+
+The script checks for macOS and Tern, installs `lftp` with Homebrew if it's missing, then runs
+`tern plugin install github.com/unlocomqx/tern-ftp-pane`. From a clone, `./install.sh --link`
+links the folder instead, for development.
 
 Open it from the command palette: **FTP: Open panel** (or **New FTP block**).
 

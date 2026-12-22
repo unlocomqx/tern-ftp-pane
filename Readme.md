@@ -115,7 +115,8 @@ Hosts and files take multiple selection like Tern's Files pane: ⌘-click toggle
 
 - Transfers run through `lftp`; the password goes in on its standard input, not its arguments.
   Saving a password passes it to `security` as an argument for a moment.
-- SFTP accepts a new host key the first time (`sftp:auto-confirm`).
+- SFTP checks host keys. A new key shows its fingerprint and asks before trusting it; a changed key is refused. Trusted keys go in `known_hosts` in the plugin's data folder, and keys in `~/.ssh/known_hosts` count too.
+- File names from the server with `/`, `..` or control characters are skipped.
 - Blank password with SFTP uses your SSH keys.
 - Upload all uses `mirror -R --only-newer`; nothing is ever deleted by sync.
 - Excludes default to `.git/, .idea/, .vscode/, node_modules/, .DS_Store`.

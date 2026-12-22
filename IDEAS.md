@@ -2,10 +2,6 @@
 
 Features not built yet, roughly by value.
 
-## Safety
-
-- **Host key check.** SFTP runs with `sftp:auto-confirm yes`, so any host key is accepted silently. Ask on first connect, remember the key, warn when it changes.
-
 ## Transfers
 
 - **Progress and cancel.** Big transfers only show a spinner. Show bytes or a percentage, and allow stopping a job.

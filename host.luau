@@ -166,6 +166,9 @@ end
 local function local_for(h, remote: string): string?
 	local lr = local_root(h)
 	local rel = under(remote, rroot(h))
+	if rel and (rel == ".." or string.find(rel, "^%.%./") or string.find(rel, "/%.%./") or string.find(rel, "/%.%.$")) then
+		return nil
+	end
 	if lr and rel then
 		return join(lr, rel)
 	end
@@ -331,6 +334,67 @@ local function with_pw(h, cb: (string?) -> ())
 	end)
 end
 
+-- A yes/no the window asks; `run` or `cancel` follows the answer.
+local function ask(st, title: string, confirm: string, run: () -> (), cancel: (() -> ())?, message: string?)
+	st.askRev = (st.askRev or 0) + 1
+	st.ask = { rev = st.askRev, title = title, message = message, confirm = confirm, run = run, cancel = cancel }
+	st.cx:render()
+end
+
+-- lftp.run, but an unknown SFTP host key asks to trust it and retries.
+local keywait: { [string]: { () -> () } } = {}
+
+local function run(st, h, pw: string?, cmds: { string }, timeout: number, cb: (any) -> ())
+	lftp.run(h, pw, cmds, timeout, function(r)
+		if not r.hostkey or not alive(st) then
+			cb(r)
+			return
+		end
+		local id = h.proto .. "://" .. h.host .. ":" .. tostring(h.port or 22)
+		local function retry(trusted: boolean)
+			if trusted then
+				lftp.run(h, pw, cmds, timeout, cb)
+			else
+				cb(r)
+			end
+		end
+		if keywait[id] then
+			table.insert(keywait[id], retry)
+			return
+		end
+		keywait[id] = { retry }
+		local function finish(trusted: boolean, msg: string?)
+			local waiting = keywait[id] or {}
+			keywait[id] = nil
+			if msg then
+				r.message = msg
+			end
+			for _, f in waiting do
+				f(trusted)
+			end
+		end
+		lftp.check_key(h, function(info)
+			if not alive(st) then
+				finish(false)
+			elseif info.changed then
+				finish(false, "Host key changed for " .. h.host .. ". Check with the server admin, then remove the old key from " .. info.changed)
+			elseif not info.lines then
+				finish(false)
+			else
+				ask(st, "Trust " .. h.host .. "?", "Trust", function()
+					if lftp.trust(info.lines) then
+						finish(true)
+					else
+						finish(false, "Couldn't save the host key")
+					end
+				end, function()
+					finish(false, "Host key not trusted")
+				end, "First connection to this server. Check its key fingerprint:\n" .. (info.fingerprint or "unknown"))
+			end
+		end)
+	end)
+end
+
 -- Runs lftp commands for the connected host, tracking a busy label.
 local function job(st, label: string, cmds: { string }, timeout: number, done: ((any) -> ())?)
 	local c = st.conn
@@ -343,7 +407,7 @@ local function job(st, label: string, cmds: { string }, timeout: number, done: (
 	status(st, label .. "…", "pending")
 	st.cx:render()
 	with_pw(h, function(pw)
-		lftp.run(h, pw, cmds, timeout, function(r)
+		run(st, h, pw, cmds, timeout, function(r)
 			st.jobs -= 1
 			st.active[label] = (st.active[label] or 1) - 1
 			if st.active[label] <= 0 then
@@ -465,13 +529,6 @@ local function remember(h, remotes: { string })
 			known_put(h, now)
 		end)
 	end
-end
-
--- A yes/no the window asks; `run` or `cancel` follows the answer.
-local function ask(st, title: string, confirm: string, run: () -> (), cancel: (() -> ())?)
-	st.askRev = (st.askRev or 0) + 1
-	st.ask = { rev = st.askRev, title = title, confirm = confirm, run = run, cancel = cancel }
-	st.cx:render()
 end
 
 -- Runs `go` unless a file in `pairs_` changed on the server since you last
@@ -1062,7 +1119,7 @@ local function test_edit(st)
 	e.testing = true
 	e.test = nil
 	local function go(pw)
-		lftp.run(h, pw, { "cd " .. qp(rroot(h)), "cls -1" }, LIST_TIMEOUT, function(r)
+		run(st, h, pw, { "cd " .. qp(rroot(h)), "cls -1" }, LIST_TIMEOUT, function(r)
 			if not alive(st) or st.edit ~= e then
 				return
 			end
@@ -1099,7 +1156,7 @@ local function pick_list(st, dir: string)
 	end
 	p.loading = true
 	p.err = nil
-	lftp.run(p.h, p.pw, { "cd " .. qp(dir), lftp.LIST }, LIST_TIMEOUT, function(r)
+	run(st, p.h, p.pw, { "cd " .. qp(dir), lftp.LIST }, LIST_TIMEOUT, function(r)
 		if not alive(st) or st.pick ~= p then
 			return
 		end
@@ -1267,7 +1324,7 @@ local function model(st)
 		fields = FIELDS,
 		sorts = tern.kv.get("sorts") or {},
 		complete = st.complete,
-		ask = if st.ask then { rev = st.ask.rev, title = st.ask.title, confirm = st.ask.confirm } else nil,
+		ask = if st.ask then { rev = st.ask.rev, title = st.ask.title, message = st.ask.message, confirm = st.ask.confirm } else nil,
 	}
 	for _, h in st.hosts do
 		table.insert(m.hosts, {
@@ -1360,7 +1417,7 @@ local function complete(st, scope: string, base: string)
 	st.compRev = (st.compRev or 0) + 1
 	local rev = st.compRev
 	local function run(pw_: string?)
-		lftp.run(h, pw_, { "cd " .. qp(dir), lftp.LIST }, LIST_TIMEOUT, function(r)
+		run(st, h, pw_, { "cd " .. qp(dir), lftp.LIST }, LIST_TIMEOUT, function(r)
 			if not alive(st) or st.compRev ~= rev then
 				return
 			end

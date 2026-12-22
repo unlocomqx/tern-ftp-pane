@@ -1258,7 +1258,7 @@ local function render(u)
 	if a and a.rev ~= lastAskRev and paneKey then
 		lastAskRev = a.rev
 		pendingConfirm = { scope = "ask", id = tostring(a.rev) }
-		u.confirm(paneKey, { title = a.title, confirm = a.confirm, destructive = true })
+		u.confirm(paneKey, { title = a.title, message = a.message, confirm = a.confirm, destructive = true })
 	end
 end
 

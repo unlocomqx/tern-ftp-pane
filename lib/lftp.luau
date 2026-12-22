@@ -13,6 +13,7 @@ local function find_bin(name: string, dirs: { string }): string
 end
 
 M.bin = find_bin("lftp", { "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin" })
+M.known_hosts = tern.plugin.data .. "/known_hosts"
 
 function M.q(s: string): string
 	local r = string.gsub(s, "\\", "\\\\")
@@ -60,7 +61,7 @@ local function preamble(h, pw: string?): { string }
 		"set net:timeout 20",
 		"set net:reconnect-interval-base 3",
 		"set xfer:clobber yes",
-		"set sftp:auto-confirm yes",
+		"set sftp:auto-confirm no",
 		"set ftp:passive-mode yes",
 	}
 	if h.proto == "ftp" then
@@ -71,19 +72,23 @@ local function preamble(h, pw: string?): { string }
 	end
 	local scheme = if h.proto == "sftp" then "sftp" else "ftp"
 	local port = h.port or M.default_port(h.proto)
+	if h.proto == "sftp" then
+		local ssh = "ssh -a -x -o StrictHostKeyChecking=yes -o 'UserKnownHostsFile=~/.ssh/known_hosts \"" .. M.known_hosts .. "\"'"
+		if not (pw and pw ~= "") then
+			ssh ..= " -o BatchMode=yes"
+		end
+		table.insert(lines, "set sftp:connect-program " .. M.q(ssh))
+	end
 	if pw and pw ~= "" then
 		table.insert(lines, "open " .. M.q(scheme .. "://" .. h.host .. ":" .. tostring(port)))
 		table.insert(lines, "user " .. M.q(h.user) .. " " .. M.q(pw))
 	else
-		if h.proto == "sftp" then
-			table.insert(lines, 'set sftp:connect-program "ssh -a -x -o BatchMode=yes"')
-		end
 		table.insert(lines, "open -u " .. M.q(h.user .. ",") .. " " .. M.q(scheme .. "://" .. h.host .. ":" .. tostring(port)))
 	end
 	return lines
 end
 
-export type Result = { ok: boolean, out: string, err: string, message: string }
+export type Result = { ok: boolean, out: string, err: string, message: string, hostkey: boolean? }
 
 local function last_line(s: string): string?
 	local last
@@ -101,6 +106,12 @@ function M.run(h, pw: string?, cmds: { string }, timeout_ms: number, cb: (Result
 		table.insert(lines, c)
 	end
 	table.insert(lines, "bye")
+	for _, l in lines do
+		if string.find(l, "[%z\r\n]") then
+			cb({ ok = false, out = "", err = "", message = "Names can't contain line breaks" })
+			return
+		end
+	end
 	local ok, err = pcall(function()
 		tern.process.run({ M.bin }, { stdin = table.concat(lines, "\n") .. "\n", timeout_ms = timeout_ms }, function(r)
 			local out = scrub(r.stdout or "", pw)
@@ -114,7 +125,8 @@ function M.run(h, pw: string?, cmds: { string }, timeout_ms: number, cb: (Result
 			else
 				msg = last_line(e) or last_line(out) or ("lftp exited " .. tostring(r.status))
 			end
-			cb({ ok = success, out = out, err = e, message = msg })
+			local hostkey = not success and string.find(e, "Host key verification failed", 1, true) ~= nil
+			cb({ ok = success, out = out, err = e, message = msg, hostkey = hostkey })
 		end)
 	end)
 	if not ok then
@@ -148,7 +160,7 @@ function M.parse_list(out: string): { Entry }
 				kind = "link"
 				name = string.sub(name, 1, -2)
 			end
-			if name ~= "." and name ~= ".." and name ~= "" then
+			if name ~= "." and name ~= ".." and name ~= "" and not string.find(name, "[/%c]") then
 				table.insert(entries, {
 					name = name,
 					kind = kind,
@@ -206,6 +218,106 @@ function M.secret_set(id: string, label: string, pw: string, cb: (boolean, strin
 	if not ok then
 		cb(false, tostring(err))
 	end
+end
+
+---------------------------------------------------------------- host keys
+
+export type KeyInfo = { changed: string?, lines: { string }?, fingerprint: string? }
+
+local function key_pattern(h): string
+	local port = h.port or 22
+	return if port == 22 then h.host else "[" .. h.host .. "]:" .. tostring(port)
+end
+
+local KEY_PREF = { "ssh-ed25519", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521", "ssh-rsa" }
+
+local function find_in(files: { string }, pattern: string, i: number, cb: (string?) -> ())
+	local f = files[i]
+	if not f then
+		cb(nil)
+		return
+	end
+	if not tern.fs.exists(f) then
+		find_in(files, pattern, i + 1, cb)
+		return
+	end
+	tern.process.run({ "/usr/bin/ssh-keygen", "-F", pattern, "-f", f }, { timeout_ms = 10000 }, function(r)
+		if r.status == 0 and string.find(r.stdout or "", "%S") then
+			cb(f)
+		else
+			find_in(files, pattern, i + 1, cb)
+		end
+	end)
+end
+
+local function scan(h, v4: boolean, cb: ({ string }) -> ())
+	local argv = { "/usr/bin/ssh-keyscan", "-T", "8", "-p", tostring(h.port or 22) }
+	if v4 then
+		table.insert(argv, "-4")
+	end
+	table.insert(argv, "--")
+	table.insert(argv, h.host)
+	tern.process.run(argv, { timeout_ms = 20000 }, function(r)
+		local lines = {}
+		for line in string.gmatch(r.stdout or "", "[^\r\n]+") do
+			if string.sub(line, 1, 1) ~= "#" and string.find(line, "%S") then
+				table.insert(lines, line)
+			end
+		end
+		if #lines == 0 and not v4 then
+			scan(h, true, cb)
+		else
+			cb(lines)
+		end
+	end)
+end
+
+-- After "Host key verification failed": a changed key names the file that
+-- holds the old one; an unknown key comes back scanned, with a fingerprint.
+function M.check_key(h, cb: (KeyInfo) -> ())
+	local ok = pcall(function()
+		local home = tern.getenv("HOME") or ""
+		find_in({ home .. "/.ssh/known_hosts", M.known_hosts }, key_pattern(h), 1, function(found)
+			if found then
+				cb({ changed = found })
+				return
+			end
+			scan(h, false, function(lines)
+				if #lines == 0 then
+					cb({})
+					return
+				end
+				local best
+				for _, t in KEY_PREF do
+					for _, l in lines do
+						if not best and string.find(l, " " .. t .. " ", 1, true) then
+							best = l
+						end
+					end
+				end
+				best = best or lines[1]
+				tern.process.run({ "/usr/bin/ssh-keygen", "-lf", "-" }, { stdin = best .. "\n", timeout_ms = 10000 }, function(r)
+					local fp = string.match(r.stdout or "", "(SHA256:%S+)")
+					local kind = string.match(r.stdout or "", "%((%w+)%)%s*$")
+					cb({ lines = lines, fingerprint = if fp then (kind or "") .. " " .. fp else nil })
+				end)
+			end)
+		end)
+	end)
+	if not ok then
+		cb({})
+	end
+end
+
+function M.trust(lines: { string }): boolean
+	return pcall(function()
+		pcall(tern.fs.mkdir, tern.plugin.data)
+		local old = if tern.fs.exists(M.known_hosts) then tern.fs.read(M.known_hosts) else ""
+		if old ~= "" and string.sub(old, -1) ~= "\n" then
+			old ..= "\n"
+		end
+		tern.fs.write(M.known_hosts, old .. table.concat(lines, "\n") .. "\n")
+	end)
 end
 
 return M

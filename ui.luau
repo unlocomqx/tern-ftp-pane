@@ -90,53 +90,146 @@ local function button(parent, key: string, caption: string?, icon: string?, opts
 	return kit.button(parent, key, props, icon, caption)
 end
 
--- An editable path: Return goes there, ⌃Space completes, Esc returns to the list.
+-- An editable path: Return goes there, Esc returns to the list. ⌃Space opens
+-- a completion popover of subfolders that filters as you type, like Tern's.
 local addr = { browse = { cwd = nil, text = nil }, pick = { cwd = nil, text = nil } }
-local addrWell = {}
+local comp = { scope = nil, open = false, base = nil, items = nil, sel = 1, loading = false, err = nil, moved = false }
 local lastCompRev = nil
+local fieldKey = {}
+local compList = {}
+
+local function splitTyped(t: string): (string, string)
+	local cut = 0
+	for i = #t, 1, -1 do
+		if string.sub(t, i, i) == "/" then
+			cut = i
+			break
+		end
+	end
+	return string.sub(t, 1, cut), string.sub(t, cut + 1)
+end
+
+local function compMatches(text: string)
+	local _, prefix = splitTyped(text)
+	local p = string.lower(prefix)
+	local starts, contains = {}, {}
+	for _, it in comp.items or {} do
+		local n = string.lower(it.name)
+		if p == "" or string.sub(n, 1, #p) == p then
+			table.insert(starts, it)
+		elseif string.find(n, p, 1, true) then
+			table.insert(contains, it)
+		end
+	end
+	for _, it in contains do
+		table.insert(starts, it)
+	end
+	return starts
+end
+
+local function compRequest(u, scope: string, base: string)
+	comp.base, comp.items, comp.loading, comp.err, comp.sel, comp.moved = base, nil, true, nil, 1, false
+	send(u, scope, "complete", base)
+end
+
+local function compClose(u)
+	if comp.open then
+		comp.open = false
+		view.render(u, "", nil, draw)
+	end
+end
+
+-- Fills in a folder and keeps the popover open on its subfolders.
+local function compAccept(u, name: string)
+	local scope = comp.scope
+	local a = addr[scope]
+	a.text = comp.base .. name .. "/"
+	compRequest(u, scope, a.text)
+	view.render(u, "", nil, draw)
+	u.focus(fieldKey[scope])
+end
 
 local function addressBar(parent, scope: string, cwd: string, listKey: () -> string?)
 	local a = addr[scope]
 	if a.cwd ~= cwd then
 		a.cwd, a.text = cwd, nil
+		if comp.scope == scope then
+			comp.open = false
+		end
 	end
+	local open = comp.open and comp.scope == scope
 	local function back(u)
 		local k = listKey()
 		if k then
 			u.focus(k)
 		end
 	end
-	local well = kit.el(parent, "addr", "div", {
-		class = "fld mono fp-addr",
-		on = { menu = function(u, ev)
-			local comp = M.complete
-			if comp and ev.value and ev.value ~= "" then
-				a.text = comp.base .. ev.value .. "/"
-				view.render(u, "", nil, draw)
-			end
-		end },
-	})
-	addrWell[scope] = well.key
+	local well = kit.el(parent, "addr", "div", { class = "fld mono fp-addr" })
+	local keys = { escape = "back", ["ctrl+space"] = "complete" }
+	if open then
+		keys.up, keys.down = "prev", "next"
+	end
+	local text = a.text or cwd
 	local input = kit.field(well, "in", {
 		class = "fld-in",
 		type = "text",
-		value = a.text or cwd,
+		value = text,
 		spellcheck = "false",
 		placeholder = "Path · ⌃Space to complete",
 		["aria-label"] = "Remote path",
-		keys = { escape = "back", ["ctrl+space"] = "complete" },
+		["aria-expanded"] = if open then "true" else "false",
+		keys = keys,
 		on = {
-			input = function(_u, ev)
+			input = function(u, ev)
 				a.text = ev.value
+				if comp.open and comp.scope == scope then
+					local base = splitTyped(ev.value)
+					if base ~= comp.base then
+						compRequest(u, scope, base)
+					end
+					comp.sel = 1
+					view.render(u, "", nil, draw)
+				end
 			end,
 			submit = function(u, ev)
+				if comp.open and comp.scope == scope then
+					local _, prefix = splitTyped(ev.value)
+					local m = compMatches(ev.value)[comp.sel]
+					if m and (prefix ~= "" or comp.moved) then
+						a.text = ev.value
+						compAccept(u, m.name)
+						return
+					end
+				end
 				a.text = nil
+				comp.open = false
 				send(u, scope, "go", ev.value)
 				back(u)
 			end,
 			shortcut = function(u, ev)
-				if ev.value == "complete" then
-					send(u, scope, "complete", a.text or cwd)
+				local act = ev.value
+				local cur = a.text or cwd
+				if act == "complete" then
+					if open then
+						compClose(u)
+					else
+						comp.scope, comp.open = scope, true
+						compRequest(u, scope, (splitTyped(cur)))
+						view.render(u, "", nil, draw)
+					end
+				elseif act == "prev" or act == "next" then
+					local n = #compMatches(cur)
+					if n > 0 then
+						comp.moved = true
+						comp.sel = ((comp.sel - 1 + (if act == "next" then 1 else -1)) % n) + 1
+						view.render(u, "", nil, draw)
+						local list = compList[scope]
+						if list then
+							u.scroll_into_view(kit.key(list, tostring(comp.sel)), "nearest")
+						end
+					end
+				elseif open then
+					compClose(u)
 				else
 					a.text = nil
 					view.render(u, "", nil, draw)
@@ -145,48 +238,79 @@ local function addressBar(parent, scope: string, cwd: string, listKey: () -> str
 			end,
 		},
 	})
-	addrWell[scope .. ":in"] = input.key
+	fieldKey[scope] = input.key
+	if open then
+		-- Tab can't be claimed: this stop right after the field takes it,
+		-- fills in the highlighted folder and hands focus back.
+		kit.el(well, "tab", "span", {
+			class = "fp-tabstop",
+			tabindex = "0",
+			["aria-hidden"] = "true",
+			on = { focus = function(u)
+				local m = compMatches(a.text or cwd)[comp.sel]
+				if m then
+					compAccept(u, m.name)
+				else
+					u.focus(fieldKey[scope])
+				end
+			end },
+		})
+	end
+
+	if open then
+		local pop = kit.el(well, "comp", "div", {
+			class = "fp-comp",
+			layer = "popover",
+			anchor = { target = well.key, side = "below", gap = 4, margin = 8, dismiss = true },
+			on = { dismiss = compClose },
+		})
+		local matches = compMatches(text)
+		local q = kit.el(pop, "q", "div", { class = "fp-comp-q" })
+		kit.glyph(q, "i", "search", "ico")
+		kit.el(q, "t", "span", { class = "fp-comp-text mono", text = text })
+		kit.el(q, "n", "span", { class = "fp-comp-n", text = if comp.loading then "" else tostring(#matches) })
+		local list = kit.el(pop, "list", "div", { class = "fp-comp-list", role = "listbox" })
+		compList[scope] = list
+		if comp.loading then
+			local row = kit.el(list, "wait", "div", { class = "fp-comp-note" })
+			spinner(row, "s")
+			kit.el(row, "t", "span", { text = "Listing…" })
+		elseif comp.err then
+			kit.el(list, "err", "div", { class = "fp-comp-note bad", text = comp.err })
+		elseif #matches == 0 then
+			kit.el(list, "none", "div", { class = "fp-comp-note", text = "No matching folders" })
+		end
+		if not comp.loading then
+			for i, m in matches do
+				if i > 200 then
+					break
+				end
+				local name = m.name
+				local row = kit.el(list, tostring(i), "div", {
+					class = if i == comp.sel then "fp-comp-row sel" else "fp-comp-row",
+					role = "option",
+					["aria-selected"] = if i == comp.sel then "true" else "false",
+					on = { click = function(u)
+						compAccept(u, name)
+					end },
+				})
+				kit.glyph(row, "i", if m.kind == "link" then "link" else "folder", "ico")
+				kit.el(row, "t", "span", { class = "mono", text = name })
+			end
+		end
+	end
 	return input
 end
 
--- Shows a finished completion: one match fills in, several open a menu.
-local function showCompletion(u)
-	local comp = M.complete
-	local seen = lastCompRev
-	lastCompRev = if comp then comp.rev else 0
-	if not comp or seen == nil or comp.rev == seen then
+-- A listing came back: show it if the popover still wants that folder.
+local function takeCompletion()
+	local c = M.complete
+	if not c or c.rev == lastCompRev then
 		return
 	end
-	if comp.scope ~= M.screen or not addrWell[comp.scope] then
-		return
-	end
-	local a = addr[comp.scope]
-	if #comp.items == 1 then
-		a.text = comp.base .. comp.items[1] .. "/"
-		view.render(u, "", nil, draw)
-		u.focus(addrWell[comp.scope .. ":in"])
-	elseif #comp.items > 1 then
-		local common = comp.items[1]
-		for _, name in comp.items do
-			local n = 0
-			while n < #common and n < #name and string.sub(common, n + 1, n + 1) == string.sub(name, n + 1, n + 1) do
-				n += 1
-			end
-			common = string.sub(common, 1, n)
-		end
-		local typed = a.text or a.cwd or ""
-		if #(comp.base .. common) > #typed then
-			a.text = comp.base .. common
-			view.render(u, "", nil, draw)
-		end
-		local rows = {}
-		for i, name in comp.items do
-			if i > 64 then
-				break
-			end
-			table.insert(rows, { id = name, label = name })
-		end
-		u.menu(addrWell[comp.scope], rows)
+	lastCompRev = c.rev
+	if comp.open and c.scope == comp.scope and c.base == comp.base then
+		comp.items, comp.err, comp.loading = c.items, c.err, false
 	end
 end
 
@@ -960,6 +1084,7 @@ end
 
 local function render(u)
 	syncDrafts()
+	takeCompletion()
 	if not sortsLoaded and M.sorts then
 		sortsLoaded = true
 		for k, v in M.sorts do
@@ -986,7 +1111,6 @@ local function render(u)
 	end
 	lastScreen = screen
 	lastEditRev = editRev
-	showCompletion(u)
 end
 
 return {

@@ -323,3 +323,106 @@
 	flex: 1 1 160px;
 	min-width: 120px;
 }
+
+/* ⌃Space completion, after Tern's own */
+.fp-comp {
+	display: flex;
+	flex-direction: column;
+	min-width: 280px;
+	max-width: 480px;
+	max-height: 380px;
+	padding: 6px;
+	border-radius: 12px;
+	background: var(--pop-fill, var(--l2));
+	backdrop-filter: var(--pop-filter, none);
+	box-shadow: var(--pop-shadow, 0 8px 28px rgb(0 0 0 / 0.35));
+	font: 13px var(--sans);
+}
+
+.fp-comp-q {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	padding: 4px 8px 8px;
+	margin-bottom: 4px;
+	border-bottom: 1px solid var(--l1);
+	color: var(--t2);
+}
+
+.fp-comp-q .ico {
+	width: 15px;
+	height: 15px;
+	flex: none;
+	color: var(--t3);
+}
+
+.fp-comp-text {
+	flex: 1 1 auto;
+	min-width: 0;
+	overflow: hidden;
+	white-space: nowrap;
+	text-overflow: ellipsis;
+}
+
+.fp-comp-n {
+	flex: none;
+	font-size: 12px;
+	color: var(--t3);
+}
+
+.fp-comp-list {
+	overflow-y: auto;
+	scrollbar-width: thin;
+}
+
+.fp-comp-row {
+	display: flex;
+	align-items: center;
+	gap: 9px;
+	height: 28px;
+	padding: 0 8px;
+	border-radius: 7px;
+	color: var(--t1);
+	white-space: nowrap;
+	cursor: default;
+}
+
+.fp-comp-row .ico {
+	width: 16px;
+	height: 16px;
+	flex: none;
+	color: var(--t2);
+}
+
+.fp-comp-row:hover {
+	background: var(--fill-1, var(--l1));
+}
+
+.fp-comp-row.sel {
+	background: var(--fill-3, var(--l2));
+}
+
+.fp-comp-row .mono {
+	font: 13px var(--mono);
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
+.fp-comp-note {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	padding: 6px 8px;
+	color: var(--t3);
+}
+
+.fp-comp-note.bad {
+	color: var(--bad, #e5484d);
+}
+
+.fp-tabstop {
+	width: 0;
+	height: 0;
+	overflow: hidden;
+	outline: none;
+}

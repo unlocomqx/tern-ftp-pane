@@ -1092,9 +1092,9 @@ local function mark_used(st, h)
 	end
 end
 
--- ⌃Space in an address bar: list the folder being typed and offer the
--- subfolders that start with the last segment.
-local function complete(st, scope: string, typed: string)
+-- ⌃Space in an address bar: the subfolders of `base` (as typed, up to its
+-- last "/"); the window filters them as the rest is typed.
+local function complete(st, scope: string, base: string)
 	local h, cwd, pw
 	if scope == "pick" and st.pick then
 		h, cwd, pw = st.pick.h, st.pick.cwd, st.pick.pw
@@ -1103,15 +1103,6 @@ local function complete(st, scope: string, typed: string)
 	else
 		return
 	end
-	local cut = 0
-	for i = #typed, 1, -1 do
-		if string.sub(typed, i, i) == "/" then
-			cut = i
-			break
-		end
-	end
-	local base = string.sub(typed, 1, cut)
-	local prefix = string.lower(string.sub(typed, cut + 1))
 	local dir = if base == "" then cwd else resolve(cwd, base)
 	st.compRev = (st.compRev or 0) + 1
 	local rev = st.compRev
@@ -1123,14 +1114,14 @@ local function complete(st, scope: string, typed: string)
 			local items = tern.json.array({})
 			if r.ok then
 				for _, e in lftp.parse_list(r.out) do
-					if e.kind ~= "file" and string.sub(string.lower(e.name), 1, #prefix) == prefix then
-						table.insert(items, e.name)
+					if e.kind ~= "file" then
+						table.insert(items, { name = e.name, kind = e.kind })
 					end
 				end
+				table.sort(items, function(x, y)
+					return string.lower(x.name) < string.lower(y.name)
+				end)
 			end
-			table.sort(items, function(a, b)
-				return string.lower(a) < string.lower(b)
-			end)
 			st.complete = { scope = scope, rev = rev, base = base, items = items, err = if r.ok then nil else r.message }
 			st.cx:render()
 		end)

@@ -8,13 +8,15 @@ A side panel for SFTP, FTP and FTPS, a bit like WebStorm's Remote Host / Deploym
 - Passwords in the macOS Keychain (service `tern-ftp-pane`), never in plugin files
 - Browse remote folders; double-click a folder to enter it, a file to edit it in Tern
 - Select several rows (⌘-click, ⇧-click, ⌘A) and download, upload or delete them in one go
+- Upload new files from your Mac into the open folder, create folders and rename
+- Warns before an upload replaces a file that changed on the server since you downloaded it
 - Upload local copy sends your local version of the selected items (from the mapped local folder) to the server, replacing it there
 - Click a column header to sort; click again to reverse. Folders stay on top, and the choice is remembered
 - Hosts show when you last connected and list the most recent first
 - Right-click a row: open, edit local file, download, upload local copy, copy path, delete (deletes ask first)
 - Pick the remote folder by browsing the server, and the local folder with the macOS folder dialog
 - Map a remote folder to a local folder: Download all, Upload all, Compare (dry run both ways)
-- Upload on save: watches the mapped local folder (and files opened from the panel) and uploads changes
+- Upload on save (a host setting): watches the mapped local folder (and files opened from the panel) and uploads changes
 
 <img src="docs/hosts-edit.png" alt="Host list and edit host form">
 
@@ -87,8 +89,8 @@ Set up a local, writable SFTP server for testing the FTP Pane plugin for Tern
 5. Create ~/Sites/ftp-pane-demo as the local folder.
 6. Tell me to add this host in the panel (command palette, "FTP: Open panel", then Add host):
    SFTP, host localhost, port 2222, user demo, password demo, remote folder /upload,
-   local folder ~/Sites/ftp-pane-demo. Then try: connect, Download all, edit a file,
-   turn on Upload on save, save, Refresh.
+   local folder ~/Sites/ftp-pane-demo. Then try: connect, Download all, edit a file with Upload on save
+   turned on in the host's settings, save, Refresh.
 Don't touch my other hosts or Keychain items. When I'm done, I can run:
 docker rm -f ftp-pane-demo
 ```
@@ -103,7 +105,7 @@ The form uses real text fields, so the usual macOS editing shortcuts (⌥←, �
 | --- | --- |
 | Hosts | ↑/↓ select, Return connect, ⌘⌫ delete, Esc clear selection |
 | Edit | Return save, Esc cancel |
-| Browse | ↑/↓ select, Return open, ⌘↓ edit local copy, ⌃⌘D download, ⌃⌘U upload local copy, ⇧⌘C copy path, ⌫ up, `r` refresh, ⌘⌫ delete, Esc clear selection, then back to hosts |
+| Browse | ↑/↓ select, Return open, ⌘↓ edit local copy, ⌃⌘D download, ⌃⌘U upload local copy, ⇧⌘C copy path, F2 or ⇧F6 rename, ⇧⌘N new folder, ⌫ up, `r` refresh, ⌘⌫ delete, Esc clear selection, then back to hosts |
 | Remote folder picker | ↑/↓ select, Return open, ⌫ up, Esc cancel |
 | Address bar (browser and picker) | ⌘L focus, Return go, Esc back to the list. ⌃Space lists subfolders that filter as you type; ↑/↓ move, Tab or Return fills in the highlighted folder and shows its subfolders, Return right after that goes there, Esc closes |
 

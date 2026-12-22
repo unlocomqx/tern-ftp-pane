@@ -1,0 +1,11 @@
+.sf-main[data-surface='plugin.ftp-pane.panel'] {
+	padding: 14px 16px;
+}
+
+.sf-dock[data-surface='plugin.ftp-pane.panel'] {
+	padding: 10px 16px 12px;
+}
+
+.sf-layer[data-surface='plugin.ftp-pane.panel'] {
+	padding: 16px;
+}

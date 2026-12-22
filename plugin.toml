@@ -5,6 +5,7 @@ version = "0.1.0"
 description = "SFTP, FTP and FTPS in a side panel: saved hosts, Keychain passwords, remote-to-local folder mapping, sync and upload on save."
 host = "host.luau"
 window = "window.luau"
+styles = ["ftp-pane.css"]
 
 [[blocks]]
 id = "panel"

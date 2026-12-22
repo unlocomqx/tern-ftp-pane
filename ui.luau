@@ -617,7 +617,7 @@ local HOST_MENU = {
 	{ id = "connect", label = "Connect", icon = "plug" },
 	{ id = "edit", label = "Edit", icon = "pen" },
 	{ id = "duplicate", label = "Duplicate", icon = "copy" },
-	{ id = "delete", label = "Delete", icon = "trash", danger = true },
+	{ id = "delete", label = "Delete", icon = "trash", destructive = true },
 }
 
 local function confirmDelete(u, title: string, scope: string, act: string, ids: { string })
@@ -702,7 +702,7 @@ local function drawHosts(root)
 		onMenu = function(u, ids, ev, at)
 			local menu = HOST_MENU
 			if #ids > 1 then
-				menu = { { id = "delete", label = "Delete " .. #ids .. " hosts", icon = "trash", danger = true } }
+				menu = { { id = "delete", label = "Delete " .. #ids .. " hosts", icon = "trash", destructive = true } }
 			end
 			u.menu(at, menu, { x = ev.clientX, y = ev.clientY })
 		end,
@@ -884,10 +884,11 @@ end
 
 local FILE_MENU = {
 	{ id = "open", label = "Open", icon = "arrow-right" },
-	{ id = "download", label = "Download", icon = "download" },
+	{ id = "openlocal", label = "Edit local file", icon = "pen", keys = "⌘↓" },
+	{ id = "download", label = "Download", icon = "download", keys = "⌃⌘D" },
 	{ id = "upload", label = "Upload", icon = "push" },
-	{ id = "copypath", label = "Copy path", icon = "copy" },
-	{ id = "delete", label = "Delete", icon = "trash", danger = true },
+	{ id = "copypath", label = "Copy path", icon = "copy", keys = "⇧⌘C" },
+	{ id = "delete", label = "Delete", icon = "trash", destructive = true, keys = "⌘⌫" },
 }
 
 local function fileAction(u, names: { string }, act: string)
@@ -897,9 +898,9 @@ local function fileAction(u, names: { string }, act: string)
 	if act == "delete" then
 		local what = if #names == 1 then names[1] else #names .. " items"
 		confirmDelete(u, "Delete " .. what .. " on the server?", "browse", "delete", names)
-	elseif act == "open" then
+	elseif act == "open" or act == "openlocal" then
 		if #names == 1 then
-			send(u, "browse", "open", names[1])
+			send(u, "browse", act, names[1])
 		end
 	else
 		send(u, "browse", act, table.concat(names, "\n"))
@@ -975,7 +976,7 @@ local function drawBrowse(root)
 			{ id = "mtime", head = "Modified", mono = true },
 		},
 		empty = if c.loading then "" else "Empty folder",
-		keys = { backspace = "up", r = "refresh", escape = "escape", ["cmd+backspace"] = "delete", ["cmd+delete"] = "delete", ["cmd+l"] = "address" },
+		keys = { backspace = "up", r = "refresh", escape = "escape", ["cmd+backspace"] = "delete", ["cmd+delete"] = "delete", ["cmd+l"] = "address", ["ctrl+cmd+d"] = "download", ["cmd+down"] = "openlocal", ["shift+cmd+c"] = "copypath" },
 		onChange = redraw,
 		onKey = function(u, act, names)
 			if act == "escape" then
@@ -985,8 +986,10 @@ local function drawBrowse(root)
 				else
 					send(u, "browse", "hosts")
 				end
-			elseif act == "delete" then
-				fileAction(u, names, "delete")
+			elseif act == "delete" or act == "download" or act == "copypath" then
+				fileAction(u, names, act)
+			elseif act == "openlocal" then
+				fileAction(u, if s.cursor and s.set[s.cursor] then { s.cursor } else names, act)
 			elseif act == "address" then
 				u.focus(addrIn.key)
 			else
@@ -1001,7 +1004,7 @@ local function drawBrowse(root)
 			if #names > 1 then
 				menu = {}
 				for _, m in FILE_MENU do
-					if m.id ~= "open" then
+					if m.id ~= "open" and m.id ~= "openlocal" then
 						table.insert(menu, m)
 					end
 				end

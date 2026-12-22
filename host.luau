@@ -1249,6 +1249,21 @@ local function on_browse(st, act: string, value: string?)
 			download(st, es, false)
 		elseif act == "upload" then
 			upload(st, es)
+		elseif act == "openlocal" then
+			local e = es[1]
+			local remote = join(c.cwd, e.name)
+			local path = local_for(c.h, remote)
+			if not path then
+				local sp = scratch_for(c.h, remote)
+				if c.scratch[sp] then
+					path = sp
+				end
+			end
+			if path and e.kind ~= "dir" and tern.fs.exists(path) then
+				st.cx:open(path)
+			else
+				status(st, "No local copy of " .. e.name .. ". Download it first", "warning")
+			end
 		elseif act == "copypath" then
 			local paths = {}
 			for _, e in es do

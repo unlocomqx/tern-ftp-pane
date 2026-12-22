@@ -435,3 +435,24 @@
 .fp-head > .btn.fp-gear:hover {
 	color: var(--t1);
 }
+
+.fp-addr-hint {
+	flex: none;
+	display: inline-flex;
+	gap: 2px;
+	margin-right: -2px;
+	opacity: 0.55;
+	pointer-events: none;
+}
+
+.fp-addr-hint .kbd {
+	font: 11px var(--sans);
+	color: var(--t3);
+	padding: 1px 4px;
+	border: 1px solid var(--l2, var(--l1));
+	border-radius: 4px;
+}
+
+.fp-addr:focus-within .fp-addr-hint {
+	opacity: 1;
+}

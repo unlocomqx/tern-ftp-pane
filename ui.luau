@@ -95,6 +95,7 @@ end
 local addr = { browse = { cwd = nil, text = nil }, pick = { cwd = nil, text = nil } }
 local comp = { scope = nil, open = false, base = nil, items = nil, sel = 1, loading = false, err = nil, moved = false }
 local lastCompRev = nil
+local COMPLETE_KEYS = table.freeze({ "⌃", "Space" })
 local fieldKey = {}
 local compList = {}
 
@@ -175,7 +176,7 @@ local function addressBar(parent, scope: string, cwd: string, listKey: () -> str
 		type = "text",
 		value = text,
 		spellcheck = "false",
-		placeholder = "Path · ⌃Space to complete",
+		placeholder = "Path",
 		["aria-label"] = "Remote path",
 		["aria-expanded"] = if open then "true" else "false",
 		keys = keys,
@@ -239,6 +240,10 @@ local function addressBar(parent, scope: string, cwd: string, listKey: () -> str
 		},
 	})
 	fieldKey[scope] = input.key
+	if not open then
+		local hint = kit.el(well, "hint", "span", { class = "fp-addr-hint", title = "Complete folder names", ["aria-hidden"] = "true" })
+		kit.kbds(hint, "k", COMPLETE_KEYS)
+	end
 	if open then
 		-- Tab can't be claimed: this stop right after the field takes it,
 		-- fills in the highlighted folder and hands focus back.

@@ -1721,7 +1721,7 @@ local function complete(st, scope: string, base: string)
 	local dir = if base == "" then cwd else resolve(cwd, base)
 	st.compRev = (st.compRev or 0) + 1
 	local rev = st.compRev
-	local function run(pw_: string?)
+	local function go(pw_: string?)
 		run(st, h, pw_, { "cd " .. qp(dir), lftp.LIST }, LIST_TIMEOUT, function(r)
 			if not alive(st) or st.compRev ~= rev then
 				return
@@ -1742,9 +1742,9 @@ local function complete(st, scope: string, base: string)
 		end)
 	end
 	if pw ~= nil then
-		run(pw)
+		go(pw)
 	else
-		with_pw(h, run)
+		with_pw(h, go)
 	end
 end
 

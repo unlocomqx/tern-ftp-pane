@@ -5,7 +5,6 @@ local q, qp = lftp.q, lftp.qp
 local LIST_TIMEOUT = 45000
 local XFER_TIMEOUT = 30 * 60 * 1000
 local POLL_MS = 2000
-local SKIP_MS = 4000
 local DEFAULT_EXCLUDE = ".git/, .idea/, .vscode/, node_modules/, .DS_Store"
 
 local FIELDS = {
@@ -556,8 +555,28 @@ local function entry(st, name: string)
 	return nil
 end
 
-local function mark_downloaded(st, path: string)
-	st.conn.skip[path] = tern.now()
+-- Notes how each file looks right after a download, so upload on save can tell
+-- the download itself from an edit made a moment later.
+local function mark_downloaded(c, files, cb: () -> ())
+	if #files == 0 then
+		cb()
+		return
+	end
+	local argv = { "/usr/bin/stat", "-f", "%Fm %z %N" }
+	for _, f in files do
+		table.insert(argv, f[1])
+	end
+	local ok = pcall(function()
+		tern.process.run(argv, { timeout_ms = 10000 }, function(r)
+			for sig, path in string.gmatch(r.stdout or "", "(%S+ %d+) ([^\r\n]+)") do
+				c.fetched[path] = sig
+			end
+			cb()
+		end)
+	end)
+	if not ok then
+		cb()
+	end
 end
 
 local function batch_label(verb: string, es): string
@@ -705,15 +724,12 @@ local function download(st, es, open_after: boolean)
 	for _, p in incoming do
 		c.incoming[p] = (c.incoming[p] or 0) + 1
 	end
-	job(st, batch_label(if open_after then "Opening" else "Downloading", es), cmds, XFER_TIMEOUT, function(r)
+	local function finish(r)
 		for _, p in incoming do
 			c.incoming[p] = (c.incoming[p] or 1) - 1
 			if c.incoming[p] <= 0 then
 				c.incoming[p] = nil
 			end
-		end
-		for _, f in files do
-			mark_downloaded(st, f[1])
 		end
 		if #files < #incoming then
 			pcall(tern.fs.write, c.stamp, "")
@@ -729,7 +745,6 @@ local function download(st, es, open_after: boolean)
 		end
 		local recs = {}
 		for _, f in files do
-			mark_downloaded(st, f[1])
 			if under(f[1], scratch_dir(h)) then
 				c.scratch[f[1]] = f[2]
 			end
@@ -744,6 +759,11 @@ local function download(st, es, open_after: boolean)
 				status(st, "Opened " .. es[1].name .. ". Turn on Upload on save in the host's settings to send edits back", nil)
 			end
 		end
+	end
+	job(st, batch_label(if open_after then "Opening" else "Downloading", es), cmds, XFER_TIMEOUT, function(r)
+		mark_downloaded(c, files, function()
+			finish(r)
+		end)
 	end, meta)
 end
 
@@ -1105,7 +1125,7 @@ stamp="$1"; shift
 [ -f "$stamp" ] || { touch "$stamp"; exit 0; }
 touch "$stamp.new"
 for d in "$@"; do
-  [ -d "$d" ] && find "$d" -type f -newer "$stamp" ! -name ".in.*" ! -path "*/.git/*" ! -path "*/node_modules/*" 2>/dev/null
+  [ -d "$d" ] && find "$d" -type f -newer "$stamp" ! -name ".in.*" ! -path "*/.git/*" ! -path "*/node_modules/*" -exec /usr/bin/stat -f "%Fm %z %N" {} + 2>/dev/null
 done
 mv "$stamp.new" "$stamp"
 ]]
@@ -1117,11 +1137,9 @@ mv "$stamp.new" "$stamp"
 		if st.conn ~= c or not alive(st) then
 			return
 		end
-		local now = tern.now()
 		local todo = {}
-		for path in string.gmatch(r.stdout or "", "[^\r\n]+") do
-			local t = c.skip[path]
-			if t and now - t < SKIP_MS then
+		for sig, path in string.gmatch(r.stdout or "", "(%S+ %d+) ([^\r\n]+)") do
+			if c.fetched[path] == sig then
 				continue
 			end
 			local busy = false
@@ -1192,7 +1210,7 @@ local function connect(st, h, cwd: string?)
 		sel = nil,
 		loading = true,
 		err = nil,
-		skip = {},
+		fetched = {},
 		incoming = {},
 		scratch = {},
 		pushing = false,
@@ -1552,12 +1570,11 @@ case "$1" in
   *assword:*)
     if [ -n "$FTP_PANE_MARK" ] && [ ! -e "$FTP_PANE_MARK" ]; then
       : > "$FTP_PANE_MARK"
-      pw=$(/usr/bin/security find-generic-password -s tern-ftp-pane -a "$FTP_PANE_HOST" -w 2>/dev/null)
-      if [ -n "$pw" ]; then
-        printf '%s
-' "$pw"
-        exit 0
-      fi
+      line=$(/usr/bin/security find-generic-password -s tern-ftp-pane -a "$FTP_PANE_HOST" -g 2>&1 >/dev/null | grep '^password: ')
+      case "$line" in
+        'password: 0x'*) hex=${line#password: 0x}; printf '%s' "${hex%% *}" | /usr/bin/xxd -r -p; echo; exit 0 ;;
+        'password: "'*) pw=${line#password: \"}; printf '%s\n' "${pw%\"}"; exit 0 ;;
+      esac
     fi
     ask "$1" secret
     ;;

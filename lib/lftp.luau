@@ -221,12 +221,24 @@ end
 
 local SECURITY = "/usr/bin/security"
 
+-- `security -w` prints passwords with non-ASCII characters or backslashes as bare
+-- hex, which looks like any other password. `-g` marks them with 0x.
+local function parse_password(text: string): string?
+	local hex = string.match(text, "password: 0x(%x+)")
+	if hex then
+		local pw = string.gsub(hex, "%x%x", function(h)
+			return string.char(tonumber(h, 16) :: number)
+		end)
+		return pw
+	end
+	return string.match(text, 'password: "(.*)"')
+end
+
 function M.secret_get(id: string, cb: (string?) -> ())
 	local ok = pcall(function()
-		tern.process.run({ SECURITY, "find-generic-password", "-s", SERVICE, "-a", id, "-w" }, { timeout_ms = 60000 }, function(r)
+		tern.process.run({ SECURITY, "find-generic-password", "-s", SERVICE, "-a", id, "-g" }, { timeout_ms = 60000 }, function(r)
 			if r.status == 0 then
-				local pw = string.gsub(r.stdout, "\r?\n$", "")
-				cb(pw)
+				cb(parse_password(r.stderr or ""))
 			else
 				cb(nil)
 			end

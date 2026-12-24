@@ -310,7 +310,9 @@ end
 
 local function log(st, line: string)
 	for l in string.gmatch(line, "[^\r\n]+") do
-		table.insert(st.log, l)
+		if not string.find(l, "^%s*%d+%s+<%-?%d+>%s") then
+			table.insert(st.log, l)
+		end
 	end
 	while #st.log > 300 do
 		table.remove(st.log, 1)
@@ -607,7 +609,28 @@ local function known_put(h, recs: { [string]: any })
 	tern.kv.set("known:" .. h.id, k)
 end
 
-local STAT = 'cls -1d --classify -s --block-size=1 --date "--time-style=+<%s>"'
+local STAT = 'recls -1d --classify -s --block-size=1 --date "--time-style=+<%s>"'
+
+local function parse_stat(text: string?): { [string]: any }
+	local out = {}
+	for line in string.gmatch(text or "", "[^\n]+") do
+		local size, t, name = string.match(line, "^%s*(%d+)%s+<(%-?%d+)>%s(.+)$")
+		if size and name then
+			name = string.gsub(name, "[@*=|]$", "")
+			out[name] = { s = tonumber(size), t = tonumber(t) }
+		end
+	end
+	return out
+end
+
+-- Uploads one file and prints how it looks on the server. Both run in one
+-- session: looking later could take someone else's change for this upload.
+local function put_cmds(cmds: { string }, from: string, to: string)
+	table.insert(cmds, "put " .. q(from) .. " -o " .. qp(to))
+	table.insert(cmds, "set cmd:fail-exit no")
+	table.insert(cmds, STAT .. " " .. qp(to))
+	table.insert(cmds, "set cmd:fail-exit yes")
+end
 
 local function remote_stat(h, paths: { string }, cb: ({ [string]: any }) -> ())
 	with_pw(h, function(pw)
@@ -616,25 +639,9 @@ local function remote_stat(h, paths: { string }, cb: ({ [string]: any }) -> ())
 			table.insert(args, qp(p))
 		end
 		lftp.run(h, pw, { "set cmd:fail-exit no", STAT .. " " .. table.concat(args, " ") }, LIST_TIMEOUT, function(r)
-			local out = {}
-			for line in string.gmatch(r.out or "", "[^\n]+") do
-				local size, t, name = string.match(line, "^%s*(%d+)%s+<(%-?%d+)>%s(.+)$")
-				if size and name then
-					name = string.gsub(name, "[@*=|]$", "")
-					out[name] = { s = tonumber(size), t = tonumber(t) }
-				end
-			end
-			cb(out)
+			cb(parse_stat(r.out))
 		end)
 	end)
-end
-
-local function remember(h, remotes: { string })
-	if #remotes > 0 then
-		remote_stat(h, remotes, function(now)
-			known_put(h, now)
-		end)
-	end
 end
 
 -- Runs `go` unless a file in `pairs_` changed on the server since you last
@@ -780,7 +787,7 @@ local function upload_cmds(h, pairs_: { { string } }): { string }
 	table.insert(cmds, "set cmd:fail-exit yes")
 	for _, p in pairs_ do
 		table.insert(cmds, "echo " .. q("Transferring file `" .. basename(p[2]) .. "'"))
-		table.insert(cmds, "put " .. q(p[1]) .. " -o " .. qp(p[2]))
+		put_cmds(cmds, p[1], p[2])
 	end
 	return cmds
 end
@@ -817,13 +824,7 @@ local function upload(st, es)
 	end
 	guard_then(st, h, pairs_, function()
 		job(st, batch_label("Uploading", es), cmds, XFER_TIMEOUT, function(r)
-			if r.ok then
-				local remotes = {}
-				for _, p in pairs_ do
-					table.insert(remotes, p[2])
-				end
-				remember(h, remotes)
-			end
+			known_put(h, parse_stat(r.out))
 			list(st, c.cwd)
 		end, {})
 	end)
@@ -868,13 +869,7 @@ local function upload_new(st, paths: { string })
 	local label = if #names == 1 then "Uploading " .. names[1] else "Uploading " .. #names .. " items"
 	local function go()
 		job(st, label, cmds, XFER_TIMEOUT, function(r)
-			if r.ok then
-				local remotes = {}
-				for _, p in pairs_ do
-					table.insert(remotes, p[2])
-				end
-				remember(h, remotes)
-			end
+			known_put(h, parse_stat(r.out))
 			list(st, c.cwd)
 		end, {})
 	end
@@ -1025,9 +1020,11 @@ local function make_file(st, name: string)
 	local empty = tern.plugin.data .. "/empty"
 	pcall(tern.fs.mkdir, tern.plugin.data)
 	pcall(tern.fs.write, empty, "")
-	job(st, "Creating " .. name, { "put " .. q(empty) .. " -o " .. qp(join(c.cwd, name)) }, LIST_TIMEOUT, function(r)
+	local cmds = { "set cmd:fail-exit yes" }
+	put_cmds(cmds, empty, join(c.cwd, name))
+	job(st, "Creating " .. name, cmds, LIST_TIMEOUT, function(r)
+		known_put(c.h, parse_stat(r.out))
 		if r.ok then
-			remember(c.h, { join(c.cwd, name) })
 			download(st, { { name = name, kind = "file" } }, true)
 		end
 		list(st, c.cwd)
@@ -1166,17 +1163,15 @@ mv "$stamp.new" "$stamp"
 		end
 		c.pushing = true
 		local names = {}
-		local remotes = {}
 		for _, p in todo do
 			table.insert(names, basename(p[1]))
-			table.insert(remotes, p[2])
 		end
 		guard_then(st, h, todo, function()
 			log(st, "Upload on save: " .. table.concat(names, ", "))
 			job(st, "Uploading " .. table.concat(names, ", "), upload_cmds(h, todo), XFER_TIMEOUT, function(res)
 				c.pushing = false
+				known_put(h, parse_stat(res.out))
 				if res.ok then
-					remember(h, remotes)
 					st.cx:toast("info", "Uploaded", table.concat(names, ", "))
 				else
 					st.cx:toast("error", "Upload failed", res.message)
